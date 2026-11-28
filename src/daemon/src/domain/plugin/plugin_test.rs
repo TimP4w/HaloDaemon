@@ -1633,6 +1633,21 @@ fn open_device(
         let handle = handle.clone();
         dev_table
             .set(
+                "close",
+                lua.create_function(move |_, _self: Table| {
+                    handle.block_on(Device::close(&*device));
+                    Ok(())
+                })
+                .map_err(from_lua_err)?,
+            )
+            .map_err(from_lua_err)?;
+    }
+
+    {
+        let device = device.clone();
+        let handle = handle.clone();
+        dev_table
+            .set(
                 "serialize",
                 lua.create_function(move |lua, _self: Table| {
                     let wire = handle.block_on(Device::serialize(&*device));

@@ -421,17 +421,8 @@ async fn add_hid_device(
     registration::release_wireless_twin(app, impl_.id()).await;
 
     // Register as a new primary device via the centralised registration lifecycle.
-    let registered = registration::register_device(app, impl_.clone()).await;
-    if !registered {
+    if !registration::register_device_and_children(app, impl_.clone()).await {
         return;
-    }
-
-    if impl_.active_state() != halod_shared::types::VisibilityState::Disabled {
-        if let Some(ctrl) = impl_.as_controller() {
-            for child in ctrl.discover_children().await {
-                registration::register_device(app, child).await;
-            }
-        }
     }
 
     // Collect the parent and all devices registered after it in a single lock
