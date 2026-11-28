@@ -46,6 +46,8 @@ pub struct HidConfig {
     /// reads from both collections are exposed as one logical HID stream.
     #[serde(default)]
     pub companion: Option<HidCompanionConfig>,
+    #[serde(default)]
+    pub udev_vendor_wide: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,6 +63,7 @@ impl Default for HidConfig {
             timeout_ms: default_timeout_ms(),
             feature_report: false,
             companion: None,
+            udev_vendor_wide: false,
         }
     }
 }

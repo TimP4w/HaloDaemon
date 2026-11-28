@@ -25,19 +25,19 @@ enum NodeKind {
 }
 
 impl NodeKind {
-    fn render(self, vid: u16, pid: u16) -> String {
-        match self {
-            Self::Hidraw => format!(
-                "KERNEL==\"hidraw*\", ATTRS{{idVendor}}==\"{vid:04x}\", ATTRS{{idProduct}}==\"{pid:04x}\", TAG+=\"uaccess\""
-            ),
-            Self::Usb => format!(
-                "SUBSYSTEM==\"usb\", ATTRS{{idVendor}}==\"{vid:04x}\", ATTRS{{idProduct}}==\"{pid:04x}\", TAG+=\"uaccess\""
-            ),
-        }
+    fn render(self, vid: u16, pid: Option<u16>) -> String {
+        let selector = match self {
+            Self::Hidraw => "KERNEL==\"hidraw*\"",
+            Self::Usb => "SUBSYSTEM==\"usb\"",
+        };
+        let product = pid.map_or_else(String::new, |pid| {
+            format!(", ATTRS{{idProduct}}==\"{pid:04x}\"")
+        });
+        format!("{selector}, ATTRS{{idVendor}}==\"{vid:04x}\"{product}, TAG+=\"uaccess\"")
     }
 }
 
-type RuleKey = (NodeKind, u16, u16);
+type RuleKey = (NodeKind, u16, Option<u16>);
 
 /// Assemble daemon-owned baseline rules with access rules inferred from the
 /// same scoped HID/USB/SMBus declarations that bound each plugin at runtime.
@@ -50,21 +50,29 @@ pub fn assemble(manifests: &[PluginManifest]) -> String {
     }) {
         let label = format!("{} ({})", manifest.display_name(), manifest.plugin_id);
         let raw_usb = manifest.transports.usb.is_some();
+        let hidraw_pid = |pid: u16| {
+            let vendor_wide = manifest
+                .transports
+                .hid
+                .as_ref()
+                .is_some_and(|hid| hid.udev_vendor_wide);
+            (!vendor_wide).then_some(pid)
+        };
 
         for device in &manifest.devices {
             if let Some(hid) = device.hid() {
                 if let Some(vid) = hid.vid {
                     for pid in hid.pids.iter().copied() {
-                        insert(&mut rules, (NodeKind::Hidraw, vid, pid), &label);
+                        insert(&mut rules, (NodeKind::Hidraw, vid, hidraw_pid(pid)), &label);
                         if raw_usb {
-                            insert(&mut rules, (NodeKind::Usb, vid, pid), &label);
+                            insert(&mut rules, (NodeKind::Usb, vid, Some(pid)), &label);
                         }
                     }
                 }
             }
             if let Some(usb) = device.usb() {
                 for &pid in &usb.pids {
-                    insert(&mut rules, (NodeKind::Usb, usb.vid, pid), &label);
+                    insert(&mut rules, (NodeKind::Usb, usb.vid, Some(pid)), &label);
                 }
             }
             if let Some(smbus) = device.smbus() {
@@ -85,7 +93,7 @@ pub fn assemble(manifests: &[PluginManifest]) -> String {
         if let Some(usb) = &manifest.transports.usb {
             for device in &usb.devices {
                 if let (Some(vid), Some(pid)) = (device.vid, device.pid) {
-                    insert(&mut rules, (NodeKind::Usb, vid, pid), &label);
+                    insert(&mut rules, (NodeKind::Usb, vid, Some(pid)), &label);
                 }
             }
         }
@@ -219,8 +227,7 @@ fn generated_device_rules(rules: &str) -> Vec<&str> {
     rules
         .lines()
         .filter(|line| {
-            (line.contains("idVendor") && line.contains("idProduct"))
-                || line.starts_with("SUBSYSTEM==\"i2c-dev\"")
+            line.contains("ATTRS{idVendor}") || line.starts_with("SUBSYSTEM==\"i2c-dev\"")
         })
         .collect()
 }
@@ -263,6 +270,60 @@ mod tests {
             .contains("SUBSYSTEM==\"usb\", ATTRS{idVendor}==\"1234\", ATTRS{idProduct}==\"0002\""));
         assert!(output
             .contains("SUBSYSTEM==\"usb\", ATTRS{idVendor}==\"abcd\", ATTRS{idProduct}==\"0102\""));
+    }
+
+    #[test]
+    fn udev_vendor_wide_grants_hidraw_by_vendor_but_keeps_usb_per_product() {
+        let temp = tempfile::tempdir().unwrap();
+        let manifest = plugin(
+            temp.path(),
+            "logi",
+            "devices:\n  - vendor: Logitech\n    model: Family\n    match: { hid: { vid: 0x046d, pids: [0xc547, 0xc095] } }\ntransports:\n  hid: { udev_vendor_wide: true }\n  usb:\n    devices:\n      - { id: primary, control: {} }\n",
+        );
+
+        let output = assemble(&[manifest]);
+        let hidraw: Vec<_> = output
+            .lines()
+            .filter(|line| line.starts_with("KERNEL==\"hidraw*\""))
+            .collect();
+        assert_eq!(
+            hidraw,
+            ["KERNEL==\"hidraw*\", ATTRS{idVendor}==\"046d\", TAG+=\"uaccess\""]
+        );
+        assert_eq!(
+            output
+                .matches("SUBSYSTEM==\"usb\", ATTRS{idVendor}==\"046d\", ATTRS{idProduct}")
+                .count(),
+            2
+        );
+        assert_eq!(device_rule_count(&output), 3);
+    }
+
+    #[test]
+    fn status_requires_the_vendor_wide_hidraw_rule() {
+        let temp = tempfile::tempdir().unwrap();
+        let manifest = plugin(
+            temp.path(),
+            "logi",
+            "devices:\n  - vendor: Logitech\n    model: Receiver\n    match: { hid: { vid: 0x046d, pid: 0xc547 } }\ntransports: { hid: { udev_vendor_wide: true } }\n",
+        );
+        let installed = temp.path().join("installed.rules");
+        std::fs::write(
+            &installed,
+            "KERNEL==\"hidraw*\", ATTRS{idVendor}==\"046d\", ATTRS{idProduct}==\"c547\", TAG+=\"uaccess\"\n",
+        )
+        .unwrap();
+        let manifests = [manifest];
+        let rules = assemble(&manifests);
+
+        let stale = status_at_paths(&rules, &manifests, [installed.as_path()]);
+        assert!(!stale.current);
+        assert_eq!(stale.plugins_requiring_update, ["logi"]);
+
+        std::fs::write(&installed, &rules).unwrap();
+        let current = status_at_paths(&rules, &manifests, [installed.as_path()]);
+        assert!(current.current);
+        assert_eq!(current.generated_rule_count, 1);
     }
 
     #[test]
