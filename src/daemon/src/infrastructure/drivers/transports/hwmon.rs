@@ -324,6 +324,11 @@ pub fn stable_id(path: &Path) -> String {
         .rfind('/')
         .map_or(relative, |position| &relative[..position]);
     let base = without_last.strip_suffix("/hwmon").unwrap_or(without_last);
+    let base = base
+        .split('/')
+        .map(without_hid_instance)
+        .collect::<Vec<_>>()
+        .join("/");
     let mut result = String::with_capacity(base.len());
     let mut underscore = false;
     for character in base.chars() {
@@ -336,6 +341,21 @@ pub fn stable_id(path: &Path) -> String {
         }
     }
     result
+}
+
+fn without_hid_instance(component: &str) -> &str {
+    let bytes = component.as_bytes();
+    let is_hid = bytes.len() == 19
+        && bytes.iter().enumerate().all(|(index, byte)| match index {
+            4 | 9 => *byte == b':',
+            14 => *byte == b'.',
+            _ => byte.is_ascii_hexdigit(),
+        });
+    if is_hid {
+        &component[..14]
+    } else {
+        component
+    }
 }
 
 fn numbered_attribute(attribute: &str, prefix: &str, suffixes: &[&str]) -> bool {
@@ -399,6 +419,29 @@ mod tests {
             stable_id(path),
             "pci0000_00_0000_00_01_2_0000_02_00_0_nvme_nvme0"
         );
+    }
+
+    #[test]
+    fn stable_id_ignores_hid_instance_counter() {
+        let first = Path::new(
+            "/sys/devices/pci0000:00/usb10/10-10/10-10.4/10-10.4:1.1/0003:1E71:3012.0005/hwmon/hwmon14",
+        );
+        let replugged = Path::new(
+            "/sys/devices/pci0000:00/usb10/10-10/10-10.4/10-10.4:1.1/0003:1E71:3012.0010/hwmon/hwmon3",
+        );
+        assert_eq!(stable_id(first), stable_id(replugged));
+        assert_eq!(
+            stable_id(first),
+            "pci0000_00_usb10_10_10_10_10_4_10_10_4_1_1_0003_1E71_3012"
+        );
+    }
+
+    #[test]
+    fn stable_id_keeps_distinct_nested_hid_devices_apart() {
+        let receiver = "/sys/devices/pci0000:00/usb10/10-4/10-4.2/10-4.2:1.2/0003:046D:C547.0003";
+        let mouse = format!("{receiver}/0003:046D:4099.000E/power_supply/hidpp_battery_2/hwmon2");
+        let headset = format!("{receiver}/0003:046D:40B5.000D/power_supply/hidpp_battery_1/hwmon3");
+        assert_ne!(stable_id(Path::new(&mouse)), stable_id(Path::new(&headset)));
     }
 
     #[test]
