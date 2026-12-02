@@ -84,6 +84,10 @@ impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for AppData {
             state.toplevels.entry(toplevel.id()).or_default();
         }
     }
+
+    wayland_client::event_created_child!(AppData, ZwlrForeignToplevelManagerV1, [
+        zwlr_foreign_toplevel_manager_v1::EVT_TOPLEVEL_OPCODE => (ZwlrForeignToplevelHandleV1, ()),
+    ]);
 }
 
 impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for AppData {
@@ -231,6 +235,18 @@ mod tests {
         assert!(
             rx.try_recv().is_err(),
             "repeat of same app must not re-emit"
+        );
+    }
+
+    #[test]
+    fn toplevel_event_can_create_its_handle() {
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(socket).unwrap();
+        let queue = conn.new_event_queue::<AppData>();
+        // Panics unless the manager declares the object its Toplevel event creates.
+        <AppData as Dispatch<ZwlrForeignToplevelManagerV1, ()>>::event_created_child(
+            zwlr_foreign_toplevel_manager_v1::EVT_TOPLEVEL_OPCODE,
+            &queue.handle(),
         );
     }
 }
