@@ -8,6 +8,17 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Debug info is the bulk of a dev build's codegen, link time, and cache size,
+# and no check here reads it.
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+
 jobs:
   # rustfmt parses but does not compile, so it needs no system deps or build —
   # keep it as a fast standalone job that gates the rest by failing early.
@@ -40,9 +51,15 @@ jobs:
         uses: fsfe/reuse-action@676e2d560c9a403aa252096d99fcab3e1132b0f5 # v6.0.0
 
   # Windows covers every workspace member, including the GUI, hardware-access
-  # library, and elevated register-bus broker.
+  # library, and elevated register-bus broker. Clippy shares no artifacts with
+  # a real build, so it runs beside build+test instead of after it.
   win-build-test:
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [test, clippy]
+    name: win-${{ matrix.task }}
     steps:
       - uses: actions/checkout@v7.0.0
 
@@ -58,26 +75,66 @@ jobs:
             mingw-w64-ucrt-x86_64-pkgconf
             mingw-w64-ucrt-x86_64-rust
 
+      # MSYS2's cargo is not on the runner PATH, so the cache is keyed by hand:
+      # a fixed CARGO_HOME outside the MSYS2 tree plus the rustc that built it.
+      - name: Locate cargo home
+        shell: pwsh
+        run: '"CARGO_HOME=$env:RUNNER_TEMP\cargo-home" >> $env:GITHUB_ENV'
+
+      - name: Read rustc version
+        id: rust
+        shell: msys2 {0}
+        run: echo "rustc=$(rustc -V | tr ' ()' '---')" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cargo cache
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/cargo-home/registry
+            ${{ runner.temp }}/cargo-home/git
+            src/target
+          key: win-${{ matrix.task }}-${{ steps.rust.outputs.rustc }}-${{ hashFiles('src/Cargo.lock') }}
+          restore-keys: win-${{ matrix.task }}-${{ steps.rust.outputs.rustc }}-
+
       - name: Build workspace
+        if: matrix.task == 'test'
         shell: msys2 {0}
         run: |
           cd src
           cargo build --workspace
 
       - name: Test workspace
+        if: matrix.task == 'test'
         shell: msys2 {0}
         run: |
           cd src
           cargo test --workspace
 
       - name: Clippy
+        if: matrix.task == 'clippy'
         shell: msys2 {0}
         run: |
           cd src
           cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Save cargo cache
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/cargo-home/registry
+            ${{ runner.temp }}/cargo-home/git
+            src/target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
   linux-build-test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [test, clippy]
+    name: linux-${{ matrix.task }}
     steps:
       - uses: actions/checkout@v7.0.0
 
@@ -93,22 +150,35 @@ jobs:
         with:
           components: clippy
 
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          workspaces: src
+          key: ${{ matrix.task }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
       - name: Install cargo-about
-        run: cargo install --locked --features cli cargo-about
+        if: matrix.task == 'test'
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-about
 
       - name: Build all
+        if: matrix.task == 'test'
         working-directory: src
         run: cargo build --workspace
 
       - name: Test all
+        if: matrix.task == 'test'
         working-directory: src
         run: cargo test --workspace
 
       - name: Clippy
+        if: matrix.task == 'clippy'
         working-directory: src
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Clippy with every feature
+        if: matrix.task == 'clippy'
         working-directory: src
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
@@ -116,9 +186,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.0
-      - uses: dtolnay/rust-toolchain@stable
       - name: Install cargo-audit
-        run: cargo install --locked cargo-audit
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-audit
       - name: Audit dependencies
         working-directory: src
         run: cargo audit
