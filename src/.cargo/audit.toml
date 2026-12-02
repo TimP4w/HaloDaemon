@@ -1,4 +1,5 @@
 [advisories]
-# crypto-bigint 0.5 via webrtc-dtls -> p256/p384; no patched release in that chain.
-# The DTLS transport only offers PSK suites, so the EC code never runs.
-ignore = ["RUSTSEC-2026-0387"]
+# crypto-bigint 0.5 and curve25519-dalek 4 via webrtc-dtls (p256/p384, x25519-dalek 2);
+# no patched release in that chain. The DTLS transport only offers plain PSK suites,
+# so the EC and X25519 code never runs.
+ignore = ["RUSTSEC-2026-0387", "RUSTSEC-2026-0620"]
