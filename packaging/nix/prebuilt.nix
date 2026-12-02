@@ -4,8 +4,8 @@
   src,
 }:
 let
-  release = "v0.13.9";
-  tarballHash = "sha256-t2NzX77x8VejpnZvm5A+v+ISUeaCJggRh2PmdIhCAC0=";
+  release = "v0.13.10";
+  tarballHash = "sha256-I9DA4dvlrsy8jab+yhO4oTEq6gwZY/kvGgYdm4BruGE=";
 
   assets = builtins.path {
     path = src + "/assets";
