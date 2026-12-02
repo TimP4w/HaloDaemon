@@ -289,6 +289,17 @@ mod tests {
             .unwrap()
     }
 
+    fn sessions_reach(server: &EchoServer, expected: usize) -> usize {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let seen = server.sessions.load(Ordering::SeqCst);
+            if seen >= expected || Instant::now() > deadline {
+                return seen;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn backend(
         runtime: &tokio::runtime::Runtime,
         addr: SocketAddr,
@@ -366,7 +377,7 @@ mod tests {
             backend.receive(Duration::from_millis(20), 64).unwrap(),
             None
         );
-        assert_eq!(server.sessions.load(Ordering::SeqCst), 1);
+        assert_eq!(sessions_reach(&server, 1), 1);
         assert_eq!(*server.identities.lock(), vec![b"client-identity".to_vec()]);
     }
 
@@ -388,10 +399,10 @@ mod tests {
         );
         backend.send(b"a").unwrap();
         backend.send(b"b").unwrap();
-        assert_eq!(server.sessions.load(Ordering::SeqCst), 1);
+        assert_eq!(sessions_reach(&server, 1), 1);
         std::thread::sleep(Duration::from_millis(120));
         backend.send(b"c").unwrap();
-        assert_eq!(server.sessions.load(Ordering::SeqCst), 2);
+        assert_eq!(sessions_reach(&server, 2), 2);
     }
 
     #[test]
