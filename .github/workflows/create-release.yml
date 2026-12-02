@@ -2,7 +2,7 @@ name: Create Release
 
 # Triggered manually to cut a new release in the correct order:
 #   1. commit      — create and push the immutable version commit
-#   2. test/build  — checkout that exact SHA on Linux and Windows
+#   2. lint/test/build — checkout that exact SHA on Linux and Windows
 #   3. package     — package only binaries built from that SHA
 #   4. tag/publish — tag the tested SHA and attach all artifacts
 
@@ -57,10 +57,9 @@ jobs:
           echo "new=$NEW" >> "$GITHUB_OUTPUT"
           echo "Current: $CURRENT → New: $NEW"
 
-  # ── Test (Linux) ─────────────────────────────────────────────────
-  # Run clippy before executing the full test suite (fail fast), then build the
-  # release binaries and cache them for the tarball packaging step.
-  test-linux:
+  # ── Lint (Linux) ─────────────────────────────────────────────────
+  # Clippy shares no artifacts with the release build, so it runs beside it.
+  lint-linux:
     needs: [prepare]
     runs-on: ubuntu-latest
     steps:
@@ -80,14 +79,39 @@ jobs:
             libwayland-dev libxkbcommon-dev libdbus-1-dev \
             clang libclang-dev pkg-config
 
-      - name: Install cargo-about
-        run: cargo install --locked --features cli cargo-about
-
-      - name: Clippy + test
+      - name: Clippy
         working-directory: src
+        run: cargo clippy --release --workspace --all-targets -- -D warnings
+
+  # ── Test (Linux) ─────────────────────────────────────────────────
+  # Run the full test suite, then build the release binaries and hand them to
+  # the packaging jobs.
+  test-linux:
+    needs: [prepare]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.0
+        with:
+          ref: ${{ needs.prepare.outputs.release_sha }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install build dependencies
         run: |
-          cargo clippy --release --workspace --all-targets -- -D warnings
-          cargo test --release --workspace
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libhidapi-dev libusb-1.0-0-dev libpipewire-0.3-dev libudev-dev \
+            libwayland-dev libxkbcommon-dev libdbus-1-dev \
+            clang libclang-dev pkg-config
+
+      - name: Install cargo-about
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-about
+
+      - name: Test
+        working-directory: src
+        run: cargo test --release --workspace
 
       - name: Build release binaries
         working-directory: src
@@ -121,10 +145,35 @@ jobs:
             src/release-binaries/halod
             src/release-binaries/halod-gui
 
+  # ── Lint (Windows) ───────────────────────────────────────────────
+  lint-windows:
+    needs: [prepare]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7.0.0
+        with:
+          ref: ${{ needs.prepare.outputs.release_sha }}
+
+      - name: Set up MSYS2 (UCRT64)
+        uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884 #v2.32.0
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-rust
+
+      - name: Clippy
+        shell: msys2 {0}
+        run: |
+          cd src
+          cargo clippy --release --workspace --all-targets -- -D warnings
+
   # ── Test (Windows) ───────────────────────────────────────────────
-  # Run clippy before executing tests (fail fast), then build the release
-  # binaries (daemon + egui UI + elevated broker) and cache them for the
-  # installer step.
+  # Run the tests, then build the release binaries (daemon + egui UI +
+  # elevated broker) and hand them to the installer step.
   test-windows:
     needs: [prepare]
     runs-on: windows-latest
@@ -146,11 +195,10 @@ jobs:
             mingw-w64-ucrt-x86_64-cargo-about
             mingw-w64-ucrt-x86_64-python
 
-      - name: Clippy + test
+      - name: Test
         shell: msys2 {0}
         run: |
           cd src
-          cargo clippy --release --workspace --all-targets -- -D warnings
           cargo test --release --workspace
 
       - name: Build release binaries
@@ -192,6 +240,11 @@ jobs:
     outputs:
       new_version: ${{ needs.version.outputs.new_version }}
       release_sha: ${{ steps.release_commit.outputs.sha }}
+    # Matches ci.yml so its linux-test dependency cache is a hit here.
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - uses: actions/checkout@v7.0.0
         with:
@@ -206,6 +259,14 @@ jobs:
             libhidapi-dev libusb-1.0-0-dev libpipewire-0.3-dev libudev-dev \
             libwayland-dev libxkbcommon-dev libdbus-1-dev \
             clang libclang-dev pkg-config
+
+      # Only this throwaway debug build reads the cache; shipped binaries are
+      # always built from scratch.
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          workspaces: src
+          shared-key: linux-test
+          save-if: false
 
       # Every package installs this one file, so it is part of the release commit.
       - name: Generate udev rules from the official plugin catalog
@@ -438,7 +499,9 @@ jobs:
         run: chmod +x src/target/release/halod src/target/release/halod-gui
 
       - name: Install cargo-deb
-        run: cargo install cargo-deb --locked
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-deb
 
       - name: Build .deb
         run: cargo deb --no-build --no-strip --manifest-path src/daemon/Cargo.toml
@@ -474,11 +537,15 @@ jobs:
       - name: Restore executable bit
         run: chmod +x src/target/release/halod src/target/release/halod-gui
 
-      - name: Install rpm tooling and cargo-generate-rpm
+      - name: Install rpm tooling
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends rpm
-          cargo install cargo-generate-rpm --locked
+
+      - name: Install cargo-generate-rpm
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-generate-rpm
 
       - name: Build .rpm
         working-directory: src
@@ -496,6 +563,8 @@ jobs:
     needs:
       [
         prepare,
+        lint-linux,
+        lint-windows,
         windows-installer,
         linux-tarball,
         linux-deb,
