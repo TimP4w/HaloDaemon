@@ -84,7 +84,7 @@ jobs:
       - name: Read rustc version
         id: rust
         shell: msys2 {0}
-        run: echo "rustc=$(rustc -V | tr ' ()' '---')" >> "$GITHUB_OUTPUT"
+        run: echo "rustc=$(rustc -V | tr -cs 'A-Za-z0-9.' '-')" >> "$GITHUB_OUTPUT"
 
       - name: Restore cargo cache
         id: cache
