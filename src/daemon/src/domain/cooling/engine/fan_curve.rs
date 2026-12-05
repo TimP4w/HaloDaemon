@@ -491,7 +491,7 @@ impl FanCurveEngine {
                 Some(ref dev) if dev.is_live() => {
                     match self.advance_presence(key, dev, &target.channel_id).await {
                         Presence::Absent => {
-                            self.clear_missing_device(key);
+                            let _ = self.drive_curve(key, target, record, &sensors, cfg).await;
                             FanCurveStatus::Disconnected
                         }
                         Presence::Probing => {
@@ -532,6 +532,26 @@ impl FanCurveEngine {
         sensors: &HashMap<String, halod_shared::types::Sensor>,
         cfg: &CoolingConfig,
     ) -> FanCurveStatus {
+        match self
+            .drive_curve(key, curve_target, record, sensors, cfg)
+            .await
+        {
+            Ok((device, target)) => {
+                self.check_stall_channel(key, &device, &curve_target.channel_id, target)
+                    .await
+            }
+            Err(status) => status,
+        }
+    }
+
+    async fn drive_curve(
+        &self,
+        key: &str,
+        curve_target: &CurveTarget,
+        record: &FanCurveRecord,
+        sensors: &HashMap<String, halod_shared::types::Sensor>,
+        cfg: &CoolingConfig,
+    ) -> Result<(Arc<dyn crate::domain::device::Device>, f32), FanCurveStatus> {
         let failsafe_duty = cfg.fan_failsafe_duty;
         let dt_s = self.elapsed_since_last_tick(key, cfg.fan_curve_tick_ms);
         if let Err(e) = record.validate() {
@@ -541,7 +561,9 @@ impl FanCurveEngine {
                 curve_target.channel_id
             );
             self.apply_failsafe(key, curve_target, failsafe_duty).await;
-            return FanCurveStatus::WriteError(format!("invalid fan curve configuration: {e}"));
+            return Err(FanCurveStatus::WriteError(format!(
+                "invalid fan curve configuration: {e}"
+            )));
         }
         let constant_duty = record.points.first().map(|point| point.1).filter(|first| {
             record
@@ -554,30 +576,30 @@ impl FanCurveEngine {
         } else {
             let Some(sensor_id) = &record.sensor_id else {
                 self.apply_failsafe(key, curve_target, failsafe_duty).await;
-                return FanCurveStatus::NoSensor;
+                return Err(FanCurveStatus::NoSensor);
             };
             let Some(sensor) = sensors.get(sensor_id) else {
                 log::debug!("Sensor not found: {sensor_id}");
                 if !self.sensor_missing_within_grace(key) {
                     self.apply_failsafe(key, curve_target, failsafe_duty).await;
                 }
-                return FanCurveStatus::NoSensor;
+                return Err(FanCurveStatus::NoSensor);
             };
             if sensor.sensor_type != halod_shared::types::SensorType::Temperature {
                 log::warn!("Sensor {sensor_id} is not a temperature sensor");
                 self.apply_failsafe(key, curve_target, failsafe_duty).await;
-                return FanCurveStatus::NoSensor;
+                return Err(FanCurveStatus::NoSensor);
             }
             if !sensor.value.is_finite() {
                 log::warn!("Sensor {sensor_id} returned a non-finite temperature");
                 if !self.sensor_missing_within_grace(key) {
                     self.apply_failsafe(key, curve_target, failsafe_duty).await;
                 }
-                return FanCurveStatus::NoSensor;
+                return Err(FanCurveStatus::NoSensor);
             }
             let Some(temp) = self.control_temp(key, sensor.value as f32, cfg) else {
                 self.apply_failsafe(key, curve_target, failsafe_duty).await;
-                return FanCurveStatus::SensorMalfunction;
+                return Err(FanCurveStatus::SensorMalfunction);
             };
             interpolate(&record.points, temp)
         };
@@ -589,7 +611,7 @@ impl FanCurveEngine {
             // Offline but present — treat as missing so we stop writing to a dead socket.
             if !device.is_live() {
                 self.record_missing_device(key);
-                return FanCurveStatus::NoDevice;
+                return Err(FanCurveStatus::NoDevice);
             }
             self.clear_missing_device(key);
             let reported = current_duty(device, &curve_target.channel_id).await;
@@ -615,7 +637,7 @@ impl FanCurveEngine {
                         curve_target.device_id,
                         curve_target.channel_id
                     );
-                    return FanCurveStatus::WriteError(e.to_string());
+                    return Err(FanCurveStatus::WriteError(e.to_string()));
                 }
                 runtime::duty_applied(
                     &self.app_state,
@@ -625,14 +647,10 @@ impl FanCurveEngine {
                 )
                 .await;
             }
-            return self
-                .check_stall_channel(key, device, &curve_target.channel_id, target)
-                .await;
-        } else {
-            self.record_missing_device(key);
+            return Ok((device.clone(), target));
         }
-
-        FanCurveStatus::NoDevice
+        self.record_missing_device(key);
+        Err(FanCurveStatus::NoDevice)
     }
 
     // Single-output shim over `process_curve`, used only by tests.
@@ -661,8 +679,8 @@ impl FanCurveEngine {
     /// reading 0 RPM is driven to full duty (`Probing`) briefly: at 100% every
     /// present fan spins, so a sustained 0 means nothing is connected. The prior
     /// duty is restored once the verdict is in. Tach-less headers (pumps) can't
-    /// be measured and are always `Connected`. An `Absent` header re-connects the
-    /// moment it reports any RPM.
+    /// be measured and are always `Connected`. An `Absent` header keeps following
+    /// its curve and re-connects the moment it reports any RPM.
     async fn advance_presence(
         &self,
         key: &str,
@@ -670,7 +688,7 @@ impl FanCurveEngine {
         channel_id: &str,
     ) -> Presence {
         const PROBE_DUTY: u8 = 100;
-        const PROBE_SECS: u64 = 2;
+        const PROBE_SECS: u64 = 5;
 
         let (presence, probe) = self.presence_snapshot(key);
         if presence == Presence::Connected {
@@ -1816,22 +1834,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tick_publishes_disconnected_and_does_not_drive_absent_fan() {
-        let fan = Arc::new(fan("fan_0").with_fan_rpm(0));
+    async fn tick_keeps_driving_a_header_judged_absent() {
+        let fan = Arc::new(
+            fan("fan_0")
+                .with_fan_rpm(0)
+                .with_fan_duty(0)
+                .with_curve(flat_curve(60.0)),
+        );
         let app = app_with(vec![fan.clone()]);
         let engine = FanCurveEngine::new(app.clone());
+        let key = curve_key(&"fan_0".parse().unwrap(), "default");
         engine.seed_presence(&"fan_0".parse().unwrap(), Presence::Absent, None);
-        let initial = fan.fan_duty();
 
         engine.tick(&instant_cfg(75)).await;
 
-        assert_eq!(
-            fan.fan_duty(),
-            initial,
-            "an absent header must not be driven to the failsafe duty"
+        assert_eq!(fan.fan_duty(), 60);
+        assert!(
+            engine.per_fan.lock()[&key].stall.is_none(),
+            "an empty header is not a stalled fan"
         );
         assert_eq!(
-            app.cooling.statuses.lock().await[&curve_key(&"fan_0".parse().unwrap(), "default")],
+            app.cooling.statuses.lock().await[&key],
             FanCurveStatus::Disconnected
         );
     }
