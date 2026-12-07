@@ -34,9 +34,8 @@ fn matches(spec: &DeviceSpec, handle: &DiscoveryHandle<'_>) -> bool {
     let pid_ok = spec.pids.is_empty() || spec.pids.contains(pid);
     (spec.any || spec.vid == Some(*vid))
         && pid_ok
-        // Linux hidraw does not expose collection usages (both are zero), so
-        // usage selectors only narrow the split collections on platforms that
-        // actually report them.
+        // hidapi reads usages from the report descriptor and reports zero when
+        // it cannot parse one; zero matches any usage selector.
         && spec
             .usage_page
             .is_none_or(|u| *usage_page == 0 || u == *usage_page)
