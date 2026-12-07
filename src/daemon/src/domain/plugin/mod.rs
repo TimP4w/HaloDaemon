@@ -46,6 +46,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::domain::device::Device;
+use crate::domain::registry::identity::{identity_from_handle, LocationKey};
 use crate::domain::registry::observers::discovery::DiscoveryHandle;
 use halod_shared::ids::{DeviceId, PluginId};
 
@@ -242,6 +243,10 @@ pub struct Registry {
     /// replug resets it.
     transport_open_failures:
         RwLock<HashMap<(PluginId, DeviceId), crate::util::backoff::FailureStreak>>,
+    /// HID nodes whose `initialize` declined them for good, keyed by
+    /// normalized node path. Kept until the node disappears or a retry
+    /// boundary (reload, re-enable, full rescan) resets open failures.
+    init_rejections: RwLock<HashSet<(PluginId, String)>>,
     content_revision: std::sync::atomic::AtomicU64,
 }
 
@@ -626,6 +631,9 @@ impl Registry {
         self.transport_open_failures
             .write()
             .retain(|(failed_plugin_id, _), _| failed_plugin_id != plugin_id);
+        self.init_rejections
+            .write()
+            .retain(|(rejecting, _)| rejecting != plugin_id);
         self.runtime_recovery.clear(plugin_id);
     }
 
@@ -651,7 +659,30 @@ impl Registry {
     /// A user-requested full discovery is another explicit retry boundary.
     pub(crate) fn reset_transport_open_failures(&self) {
         self.transport_open_failures.write().clear();
+        self.init_rejections.write().clear();
         self.runtime_recovery.clear_all();
+    }
+
+    pub(crate) fn note_init_rejection(&self, plugin_id: &PluginId, path: &str) {
+        self.init_rejections
+            .write()
+            .insert((plugin_id.clone(), path.to_owned()));
+    }
+
+    fn init_rejected(&self, plugin_id: &PluginId, handle: &DiscoveryHandle<'_>) -> bool {
+        let Some(LocationKey::HidPath(path)) = identity_from_handle(handle).location else {
+            return false;
+        };
+        self.init_rejections
+            .read()
+            .contains(&(plugin_id.clone(), path))
+    }
+
+    /// Forget rejections of HID nodes that are no longer enumerated.
+    pub(crate) fn retain_init_rejections(&self, present: impl Fn(&str) -> bool) {
+        self.init_rejections
+            .write()
+            .retain(|(_, path)| present(path));
     }
 
     /// Transport kinds of plugins with an open or init failure that still has
@@ -2035,6 +2066,7 @@ impl Registry {
             s.origins = scan.origins;
         });
         self.transport_open_failures.write().clear();
+        self.init_rejections.write().clear();
         self.content_revision
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
@@ -2101,7 +2133,9 @@ impl Registry {
             return None;
         }
         let failure_key = (manifest.plugin_id.clone(), id.clone());
-        if self.transport_open_blocked(&failure_key) {
+        if self.transport_open_blocked(&failure_key)
+            || self.init_rejected(&manifest.plugin_id, handle)
+        {
             return None;
         }
         let notify = Arc::downgrade(app);
@@ -2171,6 +2205,16 @@ impl Registry {
             pid: match handle {
                 DiscoveryHandle::Hid { pid, .. } => Some(*pid),
                 DiscoveryHandle::UsbNonHid { pid, .. } => Some(*pid),
+                _ => None,
+            },
+            usage_page: match handle {
+                DiscoveryHandle::Hid { usage_page, .. } => {
+                    (*usage_page != 0).then_some(*usage_page)
+                }
+                _ => None,
+            },
+            usage: match handle {
+                DiscoveryHandle::Hid { usage, .. } => (*usage != 0).then_some(*usage),
                 _ => None,
             },
             index: None,

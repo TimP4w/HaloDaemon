@@ -10,7 +10,7 @@ pub struct PluginApi {
     pub minor: u32,
 }
 
-pub const HOST_PLUGIN_API: PluginApi = PluginApi { major: 1, minor: 0 };
+pub const HOST_PLUGIN_API: PluginApi = PluginApi { major: 1, minor: 1 };
 
 impl PluginApi {
     pub fn is_compatible_with(self, host: PluginApi) -> bool {

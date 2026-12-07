@@ -189,6 +189,9 @@ pub struct DevMatch {
     /// HID product id, so a callback can branch on device variant (e.g. an LCD
     /// panel picking its native resolution). `None` for non-HID transports.
     pub pid: Option<u16>,
+    /// HID collection usage of the matched node; `None` when hidapi reports zero.
+    pub usage_page: Option<u16>,
+    pub usage: Option<u16>,
     /// The controller index for an integration child, so the shared script can
     /// route a capability call to the right remote controller. `None` for a
     /// directly-matched device (there's only one).
@@ -411,7 +414,10 @@ fn unknown_keyboard_layout() -> KeyboardLayout {
 #[derive(Debug, Default)]
 pub struct InitOutcome {
     pub ok: bool,
+    /// `{ ok = false, retry = false }`: the node is not this plugin's to drive.
+    pub stay_closed: bool,
     pub model: Option<String>,
+    pub device_type: Option<String>,
     /// Device-specific subset of the package's advertised capability union.
     /// `None` preserves the advertised set for older plugins.
     pub capabilities: Option<Vec<String>>,
@@ -438,8 +444,12 @@ pub struct InitOutcome {
 struct InitTable {
     #[serde(default = "default_true")]
     ok: bool,
+    #[serde(default = "default_true")]
+    retry: bool,
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    device_type: Option<String>,
     #[serde(default)]
     capabilities: Option<Vec<String>>,
     #[serde(default)]
@@ -908,7 +918,9 @@ impl PluginHandle {
                     }
                     Ok(InitOutcome {
                         ok: t.ok,
+                        stay_closed: !t.ok && !t.retry,
                         model: t.model,
+                        device_type: t.device_type,
                         capabilities: t.capabilities,
                         channels: t.channels,
                         native_effects: t.native_effects,
@@ -1723,6 +1735,14 @@ fn build_match_table(lua: &Lua, m: &DevMatch) -> Result<Table> {
     }
     if let Some(pid) = m.pid {
         t.set("pid", pid).map_err(|e| lua_err("match.pid", e))?;
+    }
+    if let Some(usage_page) = m.usage_page {
+        t.set("usage_page", usage_page)
+            .map_err(|e| lua_err("match.usage_page", e))?;
+    }
+    if let Some(usage) = m.usage {
+        t.set("usage", usage)
+            .map_err(|e| lua_err("match.usage", e))?;
     }
     if let Some(index) = m.index {
         t.set("index", index)

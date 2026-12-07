@@ -4644,6 +4644,40 @@ mod tests {
     }
 
     #[test]
+    fn a_pidless_usage_match_catches_what_specific_entries_leave() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("catch_all");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("plugin.yaml"),
+            "id: catch_all\nversion: 1.0.0\napi: \"1.1\"\ncapabilities: [lighting]\ntransports:\n  hid: {}\ndevices:\n  - vendor: Acme\n    model: Receiver\n    match: { hid: { vid: 0x046d, pid: 0xc547 } }\n  - vendor: Acme\n    model: Any\n    match: { hid: { vid: 0x046d, usage_page: 0xff43, usage: 0x0202 } }\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("main.lua"), ENTRY_LUA).unwrap();
+        let manifest = parse_manifest_from_dir(&dir).unwrap();
+        let model = |vid, pid, usage_page, usage| {
+            manifest
+                .device_for(&DiscoveryHandle::Hid {
+                    vid,
+                    pid,
+                    path: "",
+                    serial: None,
+                    idx: 0,
+                    usage_page,
+                    usage,
+                    interface_number: None,
+                })
+                .map(|spec| spec.model.as_str())
+        };
+        assert_eq!(model(0x046d, 0xc547, 0xff43, 0x0202), Some("Receiver"));
+        assert_eq!(model(0x046d, 0xb023, 0xff43, 0x0202), Some("Any"));
+        assert_eq!(model(0x046d, 0xb023, 0, 0), Some("Any"));
+        assert_eq!(model(0x046d, 0xb023, 0x0001, 0x0002), None);
+        assert_eq!(model(0x046d, 0xb023, 0xff43, 0x0001), None);
+        assert_eq!(model(0x1234, 0xb023, 0xff43, 0x0202), None);
+    }
+
+    #[test]
     fn directory_plugin_uses_nested_smbus_match() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("nested_smbus");

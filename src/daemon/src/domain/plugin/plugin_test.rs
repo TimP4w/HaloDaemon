@@ -1474,6 +1474,14 @@ fn open_device(
     let key = spec_table
         .as_ref()
         .and_then(|table| table.get::<Option<String>>("key").ok().flatten());
+    let hid_usage = |field: &str, declared: Option<u16>| {
+        spec_table
+            .as_ref()
+            .and_then(|table| table.get::<Option<u16>>(field).ok().flatten())
+            .or(declared)
+    };
+    let usage_page = hid_usage("usage_page", spec.hid().and_then(|hid| hid.usage_page));
+    let usage = hid_usage("usage", spec.hid().and_then(|hid| hid.usage));
     let smbus_addr = spec
         .smbus()
         .and_then(|smbus| smbus.addresses.first())
@@ -1484,6 +1492,8 @@ fn open_device(
         addr: smbus_addr,
         vid: spec_vid,
         pid,
+        usage_page,
+        usage,
         index: None,
         key,
         name: None,
@@ -2435,6 +2445,43 @@ mod tests {
         std::fs::write(
             dir.join("test.lua"),
             "return function(h)\n  h:inject_data('host.sensors.aa', { value = 42 })\n  local dev = h:open(); h:assert(dev:initialize(), 'initialized')\n  h:assert_eq(h:data_record('fixture.current').value.ok, true, 'published record')\n  h:assert_eq(h:data_record('host.sensors.aa').value.value, 42, 'injected record')\n  h:invalidate_data('host.sensors.aa')\n  h:assert_eq(h:data_record('host.sensors.aa').status, 'unavailable', 'invalidated record')\nend",
+        )
+        .unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        assert_eq!(run(runtime.handle().clone(), &dir).unwrap(), 0);
+    }
+
+    #[test]
+    fn dev_match_carries_the_matched_usage_and_read_any_returns_a_long_report() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("fixture");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("plugin.yaml"),
+            "id: fixture\nversion: 1.0.0\napi: \"1.1\"\ndevices:\n  - vendor: x\n    model: y\n    match: { hid: { vid: 0x046d, usage_page: 0xff43, usage: 0x0202 } }\ntransports:\n  hid: {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("main.lua"),
+            r#"return { initialize = function(dev)
+                local report = dev.transport:read_any(64)
+                return { ok = dev.match.usage_page == 0xff43 and dev.match.usage == 0x0202
+                    and dev.match.pid == nil and #report == 64 }
+            end }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("test.lua"),
+            r#"return function(h)
+                local report = {}
+                for i = 1, 64 do report[i] = i end
+                h:assert(h:open({ reads = { report } }):initialize(), "declared usage")
+                h:assert(not h:open({ reads = { report }, usage_page = 0x0001 }):initialize(), "overridden usage")
+            end"#,
         )
         .unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread()

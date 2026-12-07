@@ -446,3 +446,80 @@ async fn the_restore_scope_covers_its_own_task_only() {
     assert_eq!(seen, (true, false));
     assert!(!super::restore_in_flight(), "the scope ends with the pass");
 }
+
+fn write_rejecting_hid_plugin(root: &std::path::Path, id: &str) {
+    let dir = root.join(id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("plugin.yaml"),
+        format!(
+            "id: {id}\nversion: 1.0.0\napi: \"1.1\"\ncapabilities: [lighting]\ntransports:\n  hid: {{}}\ndevices:\n  - vendor: Acme\n    model: Any\n    match:\n      hid: {{ vid: 0x1234, pid: 0x5678 }}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("main.lua"),
+        "return { initialize = function() return { ok = false, retry = false } end, apply = function() end }\n",
+    )
+    .unwrap();
+}
+
+fn hid_handle(path: &str) -> crate::domain::registry::observers::discovery::DiscoveryHandle<'_> {
+    crate::domain::registry::observers::discovery::DiscoveryHandle::Hid {
+        vid: 0x1234,
+        pid: 0x5678,
+        path,
+        serial: None,
+        idx: 0,
+        usage_page: 0,
+        usage: 0,
+        interface_number: None,
+    }
+}
+
+#[tokio::test]
+async fn a_rejected_hid_node_is_not_opened_again_until_it_disappears() {
+    let root = tempfile::tempdir().unwrap();
+    write_rejecting_hid_plugin(root.path(), "picky");
+    let app = test_support::app_with(vec![]);
+    app.registry.load_dir(root.path());
+    let plugin: PluginId = "picky".parse().unwrap();
+    let opens = || app.registry.transport_open_failures.read().len();
+
+    app.registry
+        .note_init_rejection(&plugin, "/dev/hidraw-gone");
+    app.registry
+        .note_init_rejection(&"other".parse().unwrap(), "/dev/hidraw-other");
+    assert!(app
+        .registry
+        .make_device(&app, &hid_handle("/dev/hidraw-gone"))
+        .is_none());
+    assert_eq!(opens(), 0, "the rejected node was not reopened");
+
+    app.registry
+        .retain_init_rejections(|path| path == "/dev/hidraw-other");
+    assert!(app
+        .registry
+        .make_device(&app, &hid_handle("/dev/hidraw-gone"))
+        .is_none());
+    assert_eq!(opens(), 1, "a node that reappears is opened again");
+    assert_eq!(app.registry.init_rejections.read().len(), 1);
+}
+
+#[test]
+fn retry_boundaries_forget_init_rejections() {
+    let registry = super::Registry::default();
+    let picky: PluginId = "picky".parse().unwrap();
+    let other: PluginId = "other".parse().unwrap();
+    registry.note_init_rejection(&picky, "/dev/hidraw1");
+    registry.note_init_rejection(&other, "/dev/hidraw1");
+    assert!(registry.init_rejected(&picky, &hid_handle("/dev/hidraw1")));
+    assert!(!registry.init_rejected(&picky, &hid_handle("/dev/hidraw2")));
+
+    registry.reset_transport_open_failures_for(&picky);
+    assert!(!registry.init_rejected(&picky, &hid_handle("/dev/hidraw1")));
+    assert!(registry.init_rejected(&other, &hid_handle("/dev/hidraw1")));
+
+    registry.reset_transport_open_failures();
+    assert!(!registry.init_rejected(&other, &hid_handle("/dev/hidraw1")));
+}

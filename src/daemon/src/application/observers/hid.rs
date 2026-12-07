@@ -7,6 +7,7 @@ use tokio::time::Instant;
 
 use crate::application::usecases::registry::registration;
 use crate::application::usecases::registry::runtime;
+use crate::domain::registry::identity::normalize_hid_path;
 use crate::infrastructure::drivers::transports::hid::physical_path_stem;
 use crate::util::backoff::{respawn_wait, FailureStreak};
 use crate::{
@@ -61,6 +62,10 @@ pub async fn hotplug_monitor(app: Arc<AppState>) {
             .map(|i| hid_key(i.vid, i.pid, &i.serial, &i.path))
             .collect();
         let tracked_keys: HashSet<String> = app.hid.keys().await;
+        let live_paths: HashSet<String> =
+            live.iter().map(|i| normalize_hid_path(&i.path)).collect();
+        app.registry
+            .retain_init_rejections(|path| live_paths.contains(path));
 
         for key in tracked_keys
             .difference(&live_keys)

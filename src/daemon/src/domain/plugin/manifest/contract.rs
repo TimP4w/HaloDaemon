@@ -210,7 +210,7 @@ pub const TABLES_V1: &[TableContract] = &[
     },
     TableContract {
         name: "dev.match",
-        fields: "transport; bus?; addr?; vid?; pid?; index?; key?; name?; declared extra fields",
+        fields: "transport; bus?; addr?; vid?; pid?; usage_page?; usage?; index?; key?; name?; declared extra fields",
     },
     TableContract {
         name: "Event",
@@ -226,7 +226,7 @@ pub const TABLES_V1: &[TableContract] = &[
     },
     TableContract {
         name: "InitTable",
-        fields: "ok?; model?; capabilities?; channels={{id; name; topology; led_count; led_ids?; leds?; rings?; chainable?; max_leds?; color_order?; cooling_channel?; native_effects?}, ...}?; native_effects?; lcd?; accessories?; controls?; dpi?; cooling={channels={{id; name; kind='fan'|'pump'; controllable}, ...}}?; key_remap?; keyboard?; ranges?; choices?",
+        fields: "ok?; retry?; model?; device_type?; capabilities?; channels={{id; name; topology; led_count; led_ids?; leds?; rings?; chainable?; max_leds?; color_order?; cooling_channel?; native_effects?}, ...}?; native_effects?; lcd?; accessories?; controls?; dpi?; cooling={channels={{id; name; kind='fan'|'pump'; controllable}, ...}}?; key_remap?; keyboard?; ranges?; choices?",
     },
     TableContract {
         name: "DetectedController",
