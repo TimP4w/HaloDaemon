@@ -1744,7 +1744,7 @@ mod tests {
     use super::*;
     use crate::infrastructure::drivers::transports::mock::test_transport::MockTransport;
     use crate::infrastructure::drivers::transports::{HidTransport, Transport, TransportEvent};
-    use halod_shared::types::RgbColor;
+    use halod_shared::types::{BatteryStatus, RgbColor};
 
     fn channel(id: &str) -> InitLightingChannel {
         InitLightingChannel {
@@ -1967,6 +1967,36 @@ mod tests {
         LightingState::Static {
             color: RgbColor { r: 1, g: 2, b: 3 },
         }
+    }
+
+    #[tokio::test]
+    async fn get_batteries_maps_every_status_string() {
+        let h = spawn(
+            r#"return { get_batteries = function()
+                local out = {}
+                for i, status in ipairs({ "charging", "discharging", "full", "unknown" }) do
+                    out[i] = { key = status, label = status, level = 100, status = status }
+                end
+                return out
+            end }"#,
+            vec![],
+        );
+        let statuses: Vec<_> = h
+            .battery_get()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|battery| battery.status)
+            .collect();
+        assert_eq!(
+            statuses,
+            [
+                BatteryStatus::Charging,
+                BatteryStatus::Discharging,
+                BatteryStatus::Full,
+                BatteryStatus::Unknown
+            ]
+        );
     }
 
     #[tokio::test]

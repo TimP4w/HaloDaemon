@@ -706,8 +706,22 @@ mod default_tests {
             serde_json::to_value(BatteryStatus::Unknown).unwrap(),
             json!("unknown")
         );
-        let s: BatteryStatus = serde_json::from_value(json!("charging")).unwrap();
-        assert_eq!(s, BatteryStatus::Charging);
+        assert_eq!(
+            serde_json::to_value(BatteryStatus::Full).unwrap(),
+            json!("full")
+        );
+        for status in [
+            BatteryStatus::Charging,
+            BatteryStatus::Discharging,
+            BatteryStatus::Full,
+            BatteryStatus::Unknown,
+        ] {
+            let wire = serde_json::to_value(&status).unwrap();
+            assert_eq!(
+                serde_json::from_value::<BatteryStatus>(wire).unwrap(),
+                status
+            );
+        }
     }
 
     #[test]
