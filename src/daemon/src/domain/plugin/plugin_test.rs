@@ -25,7 +25,7 @@ use crate::infrastructure::http::{
 use std::collections::HashMap;
 
 use halod_shared::types::{
-    EffectParamValue, LightingState, RgbColor, WriteRateLimit, WriteRateStatus,
+    DeviceCapability, EffectParamValue, LightingState, RgbColor, WriteRateLimit, WriteRateStatus,
 };
 
 use super::engine::device::{LuaDevice, LuaDeviceParts, LuaDeviceSpawnParts, LuaDeviceWorker};
@@ -51,6 +51,7 @@ use crate::domain::device::KeyRemapCapability;
 use crate::domain::device::KeyboardLayoutCapability;
 use crate::domain::device::LcdCapability;
 use crate::domain::device::OnboardProfilesCapability;
+use crate::domain::device::PairingCapability;
 use crate::domain::device::RangeCapability;
 use crate::domain::device::SensorCapability;
 use crate::domain::plugin::ResolvedConfig;
@@ -1981,6 +1982,71 @@ fn open_device(
         let handle = handle.clone();
         dev_table
             .set(
+                "start_pairing",
+                lua.create_function(move |_, (_self, timeout): (Table, u8)| {
+                    handle
+                        .block_on(PairingCapability::start_pairing(&*device, timeout))
+                        .map_err(to_lua_err)
+                })
+                .map_err(from_lua_err)?,
+            )
+            .map_err(from_lua_err)?;
+    }
+
+    {
+        let device = device.clone();
+        let handle = handle.clone();
+        dev_table
+            .set(
+                "stop_pairing",
+                lua.create_function(move |_, _self: Table| {
+                    handle
+                        .block_on(PairingCapability::stop_pairing(&*device))
+                        .map_err(to_lua_err)
+                })
+                .map_err(from_lua_err)?,
+            )
+            .map_err(from_lua_err)?;
+    }
+
+    {
+        let device = device.clone();
+        let handle = handle.clone();
+        dev_table
+            .set(
+                "pair_candidate",
+                lua.create_function(move |_, (_self, id): (Table, String)| {
+                    handle
+                        .block_on(PairingCapability::pair_candidate(&*device, &id))
+                        .map_err(to_lua_err)
+                })
+                .map_err(from_lua_err)?,
+            )
+            .map_err(from_lua_err)?;
+    }
+
+    {
+        let device = device.clone();
+        let handle = handle.clone();
+        dev_table
+            .set(
+                "pairing_status",
+                lua.create_function(move |lua, _self: Table| {
+                    match handle.block_on(PairingCapability::to_wire(&*device)) {
+                        Some(DeviceCapability::Pairing(status)) => lua.to_value(&status),
+                        _ => Err(mlua::Error::runtime("pairing_status failed")),
+                    }
+                })
+                .map_err(from_lua_err)?,
+            )
+            .map_err(from_lua_err)?;
+    }
+
+    {
+        let device = device.clone();
+        let handle = handle.clone();
+        dev_table
+            .set(
                 "set_range",
                 lua.create_function(move |_, (_self, key, value): (Table, String, i32)| {
                     handle
@@ -2445,6 +2511,65 @@ mod tests {
         std::fs::write(
             dir.join("test.lua"),
             "return function(h)\n  h:inject_data('host.sensors.aa', { value = 42 })\n  local dev = h:open(); h:assert(dev:initialize(), 'initialized')\n  h:assert_eq(h:data_record('fixture.current').value.ok, true, 'published record')\n  h:assert_eq(h:data_record('host.sensors.aa').value.value, 42, 'injected record')\n  h:invalidate_data('host.sensors.aa')\n  h:assert_eq(h:data_record('host.sensors.aa').status, 'unavailable', 'invalidated record')\nend",
+        )
+        .unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        assert_eq!(run(runtime.handle().clone(), &dir).unwrap(), 0);
+    }
+
+    #[test]
+    fn harness_drives_candidate_pairing_through_passkey_to_paired() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("fixture");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("plugin.yaml"),
+            "id: fixture\nversion: 1.0.0\napi: \"1.1\"\ncapabilities: [pairing]\ndevices:\n  - vendor: x\n    model: y\n    match: { hid: { vid: 1, pid: 2 } }\ntransports:\n  hid: {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("main.lua"),
+            r#"local status = { state = "idle", max_slots = 6, slots = {} }
+            return {
+                start_pairing = function(dev, timeout)
+                    status = { state = "discovering", max_slots = 6, slots = {}, candidates = {
+                        { id = "aa", name = "Keys", kind = "keyboard" },
+                        { id = "bb", name = "Mouse", kind = "mouse" },
+                    } }
+                end,
+                pair_candidate = function(dev, id)
+                    status = { state = "passkey", max_slots = 6, slots = {},
+                        passkey = id == "aa" and { digits = "123456" } or { clicks = { "left", "right" } } }
+                end,
+                stop_pairing = function(dev)
+                    status = { state = "paired", max_slots = 6, slots = {} }
+                end,
+                unpair = function(dev, slot) end,
+                pairing_status = function(dev) return status end,
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("test.lua"),
+            r#"return function(h)
+                local dev = h:open()
+                h:assert(dev:initialize(), "initialized")
+                dev:start_pairing(30)
+                local found = dev:pairing_status()
+                h:assert_eq(found.state, "discovering", "discovering")
+                h:assert_eq(found.candidates[2], { id = "bb", name = "Mouse", kind = "mouse" }, "candidate")
+                dev:pair_candidate("bb")
+                local passkey = dev:pairing_status()
+                h:assert_eq(passkey.state, "passkey", "passkey state")
+                h:assert_eq(passkey.passkey.clicks, { "left", "right" }, "clicks")
+                h:assert_eq(passkey.candidates, nil, "candidates cleared")
+                dev:stop_pairing()
+                h:assert_eq(dev:pairing_status().state, "paired", "paired")
+            end"#,
         )
         .unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread()

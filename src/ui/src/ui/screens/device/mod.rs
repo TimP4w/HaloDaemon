@@ -634,9 +634,8 @@ mod tests {
             DeviceType::Other,
             vec![DeviceCapability::Pairing(PairingStatus {
                 state: PairingState::Listening,
-                error: None,
                 max_slots: 1,
-                slots: vec![],
+                ..Default::default()
             })],
         );
         let mut state = TopicStore::default();

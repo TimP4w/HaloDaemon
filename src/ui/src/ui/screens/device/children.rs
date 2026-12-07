@@ -4,7 +4,10 @@
 use crate::ui::components as widgets;
 use egui::{Align2, Pos2, Rect, Sense, Stroke, Vec2};
 use halod_shared::commands::{DaemonCommand, DeviceOp};
-use halod_shared::types::{DeviceCapability, PairingSlot, PairingState, PairingStatus, WireDevice};
+use halod_shared::types::{
+    DeviceCapability, DeviceType, PairingCandidate, PairingPasskey, PairingSlot, PairingState,
+    PairingStatus, PasskeyClick, WireDevice,
+};
 
 use super::{DeviceUi, TabCtx};
 use crate::domain::models::device as model;
@@ -74,6 +77,10 @@ fn titled_list_card(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui:
 }
 
 fn child_row(ui: &mut egui::Ui, d: &WireDevice) -> bool {
+    device_row(ui, d.device_type, &d.name)
+}
+
+fn device_row(ui: &mut egui::Ui, device_type: DeviceType, name: &str) -> bool {
     let (row, resp) = widgets::hover_row(ui, 52.0, false);
     let p = ui.painter();
     p.line_segment(
@@ -85,18 +92,18 @@ fn child_row(ui: &mut egui::Ui, d: &WireDevice) -> bool {
     let badge_rect = Rect::from_center_size(Pos2::new(row.left() + 35.0, cy), Vec2::splat(34.0));
     p.rect_filled(badge_rect, 8.0, theme::TILE_BG);
     let glyph = Rect::from_center_size(badge_rect.center(), Vec2::splat(20.0));
-    icons::draw_device(p, glyph, d.device_type, theme::TEXT_DIM);
+    icons::draw_device(p, glyph, device_type, theme::TEXT_DIM);
     p.text(
         Pos2::new(badge_rect.right() + 12.0, cy),
         Align2::LEFT_CENTER,
-        &d.name,
+        name,
         theme::medium(13.0),
         theme::TEXT,
     );
     p.text(
         Pos2::new(row.right() - 18.0, cy),
         Align2::RIGHT_CENTER,
-        model::type_label(d),
+        model::device_type_label(device_type),
         theme::body_sm(),
         theme::TEXT_MUT,
     );
@@ -111,11 +118,10 @@ pub fn pairing(ui: &mut egui::Ui, ctx: &TabCtx, st: &mut DeviceUi) {
         return;
     };
     let id = ctx.dev.id.clone();
-    let listening = matches!(ps.state, PairingState::Listening);
 
     let cols_resp = ui.scope(|ui| {
         ui.columns(2, |cols| {
-            receiver_panel(&mut cols[0], &id, ctx, &ps, listening);
+            receiver_panel(&mut cols[0], &id, ctx, &ps);
             slots_panel(&mut cols[1], &id, &ps, &mut st.pending_unpair);
         });
     });
@@ -153,15 +159,80 @@ fn unpair_command(id: &DeviceId, slot: u8) -> DaemonCommand {
     }
 }
 
+fn pair_candidate_command(id: &DeviceId, candidate_id: &str) -> DaemonCommand {
+    DaemonCommand::Device {
+        device_id: id.clone(),
+        op: DeviceOp::ReceiverPairCandidate {
+            candidate_id: candidate_id.to_owned(),
+        },
+    }
+}
+
 const PAIR_TIMEOUT_SECS: u8 = 30;
 
-fn receiver_panel(
-    ui: &mut egui::Ui,
-    id: &DeviceId,
-    ctx: &TabCtx,
-    ps: &PairingStatus,
-    listening: bool,
-) {
+#[derive(Debug, PartialEq)]
+enum PairingPhase<'a> {
+    Idle,
+    Listening,
+    Discovering(&'a [PairingCandidate]),
+    Passkey(&'a PairingPasskey),
+}
+
+fn pairing_phase(ps: &PairingStatus, cancelled: bool) -> PairingPhase<'_> {
+    if cancelled {
+        return PairingPhase::Idle;
+    }
+    match (ps.state, &ps.passkey) {
+        (PairingState::Listening, _) => PairingPhase::Listening,
+        (PairingState::Passkey, Some(passkey)) => PairingPhase::Passkey(passkey),
+        (PairingState::Discovering | PairingState::Passkey, _) => {
+            PairingPhase::Discovering(&ps.candidates)
+        }
+        (PairingState::Idle | PairingState::Paired | PairingState::Error, _) => PairingPhase::Idle,
+    }
+}
+
+fn click_sequence(clicks: &[PasskeyClick]) -> String {
+    clicks
+        .iter()
+        .map(|click| match click {
+            PasskeyClick::Left => t!("device.children_click_left"),
+            PasskeyClick::Right => t!("device.children_click_right"),
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+fn passkey_instruction(ui: &mut egui::Ui, passkey: &PairingPasskey) {
+    if let Some(digits) = &passkey.digits {
+        ui.label(
+            egui::RichText::new(digits)
+                .font(theme::semibold(30.0))
+                .color(theme::TEXT),
+        );
+        ui.add_space(theme::SPACE_8);
+        ui.label(
+            egui::RichText::new(t!("device.children_type_passkey"))
+                .font(theme::body_md())
+                .color(theme::TEXT_DIM),
+        );
+    }
+    if !passkey.clicks.is_empty() {
+        ui.label(
+            egui::RichText::new(t!("device.children_click_passkey"))
+                .font(theme::body_md())
+                .color(theme::TEXT_DIM),
+        );
+        ui.add_space(theme::SPACE_8);
+        ui.label(
+            egui::RichText::new(click_sequence(&passkey.clicks))
+                .font(theme::medium(13.0))
+                .color(theme::TEXT),
+        );
+    }
+}
+
+fn receiver_panel(ui: &mut egui::Ui, id: &DeviceId, ctx: &TabCtx, ps: &PairingStatus) {
     let state_key = egui::Id::unique(("pair_started", id));
     let cancel_key = egui::Id::unique(("pair_cancelled", id));
     let now = ui.ctx().input(|i| i.time);
@@ -169,7 +240,8 @@ fn receiver_panel(
     let cancelled = ui
         .ctx()
         .data(|d| d.get_temp::<bool>(cancel_key).unwrap_or(false));
-    let listening = listening && !cancelled;
+    let phase = pairing_phase(ps, cancelled);
+    let listening = phase == PairingPhase::Listening;
 
     // Track when listening started; clear when not listening.
     if listening {
@@ -218,6 +290,16 @@ fn receiver_panel(
                     theme::TEXT,
                 );
                 ui.ctx().request_repaint();
+            } else if phase != PairingPhase::Idle {
+                p.circle_filled(center, r, theme::TILE_BG);
+                p.circle_stroke(center, r, Stroke::new(2.0, theme::CYAN));
+                p.text(
+                    center,
+                    Align2::CENTER_CENTER,
+                    "…",
+                    theme::body(30.0),
+                    theme::TEXT_DIM,
+                );
             } else {
                 p.circle_filled(center, r, theme::TILE_BG);
                 p.circle_stroke(center, r, Stroke::new(1.0, theme::BORDER_INNER));
@@ -235,12 +317,38 @@ fn receiver_panel(
             let used = ps.slots.len();
             let max = ps.max_slots as usize;
 
-            if listening {
-                ui.label(
-                    egui::RichText::new(t!("device.children_hold_pair_button"))
-                        .font(theme::body_md())
-                        .color(theme::TEXT_DIM),
-                );
+            if phase != PairingPhase::Idle {
+                match phase {
+                    PairingPhase::Discovering([]) => {
+                        ui.label(
+                            egui::RichText::new(t!("device.children_discovering"))
+                                .font(theme::body_md())
+                                .color(theme::TEXT_DIM),
+                        );
+                    }
+                    PairingPhase::Discovering(candidates) => {
+                        ui.label(
+                            egui::RichText::new(t!("device.children_pick_candidate"))
+                                .font(theme::body_md())
+                                .color(theme::TEXT_DIM),
+                        );
+                        ui.add_space(theme::SPACE_8);
+                        for candidate in candidates {
+                            if device_row(ui, candidate.kind, &candidate.name) {
+                                ipc::send(ctx.cmd, pair_candidate_command(id, &candidate.id));
+                            }
+                        }
+                    }
+                    PairingPhase::Passkey(passkey) => passkey_instruction(ui, passkey),
+                    PairingPhase::Listening => {
+                        ui.label(
+                            egui::RichText::new(t!("device.children_hold_pair_button"))
+                                .font(theme::body_md())
+                                .color(theme::TEXT_DIM),
+                        );
+                    }
+                    PairingPhase::Idle => {}
+                }
                 ui.add_space(theme::SPACE_8);
                 if widgets::button(
                     ui,
@@ -387,6 +495,83 @@ mod tests {
         assert!(matches!(
             command,
             DaemonCommand::Device { device_id, op: DeviceOp::ReceiverUnpair { slot: 2 } } if device_id == "rx-1"
+        ));
+    }
+
+    fn status(state: PairingState) -> PairingStatus {
+        PairingStatus {
+            state,
+            max_slots: 6,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_unifying_receiver_listens_without_candidates_or_passkey() {
+        assert_eq!(
+            pairing_phase(&status(PairingState::Listening), false),
+            PairingPhase::Listening
+        );
+        for state in [
+            PairingState::Idle,
+            PairingState::Paired,
+            PairingState::Error,
+        ] {
+            assert_eq!(pairing_phase(&status(state), false), PairingPhase::Idle);
+        }
+    }
+
+    #[test]
+    fn cancelling_hides_every_active_phase() {
+        for state in [
+            PairingState::Listening,
+            PairingState::Discovering,
+            PairingState::Passkey,
+        ] {
+            assert_eq!(pairing_phase(&status(state), true), PairingPhase::Idle);
+        }
+    }
+
+    #[test]
+    fn discovery_lists_candidates_and_a_passkey_replaces_them() {
+        let mut ps = status(PairingState::Discovering);
+        ps.candidates = vec![PairingCandidate {
+            id: "aa".into(),
+            name: "Keys".into(),
+            kind: DeviceType::Keyboard,
+        }];
+        assert_eq!(
+            pairing_phase(&ps, false),
+            PairingPhase::Discovering(&ps.candidates)
+        );
+        ps.state = PairingState::Passkey;
+        assert_eq!(
+            pairing_phase(&ps, false),
+            PairingPhase::Discovering(&ps.candidates),
+            "a passkey state without a passkey keeps waiting"
+        );
+        let passkey = PairingPasskey {
+            digits: Some("123456".into()),
+            clicks: vec![],
+        };
+        ps.passkey = Some(passkey.clone());
+        assert_eq!(pairing_phase(&ps, false), PairingPhase::Passkey(&passkey));
+    }
+
+    #[test]
+    fn click_sequence_keeps_the_order_of_every_click() {
+        let clicks = [PasskeyClick::Right, PasskeyClick::Left, PasskeyClick::Left];
+        assert_eq!(click_sequence(&clicks), "Right · Left · Left");
+        assert_eq!(click_sequence(&[]), "");
+    }
+
+    #[test]
+    fn picking_a_candidate_targets_the_receiver() {
+        let command = pair_candidate_command(&"rx-1".parse().unwrap(), "aa");
+        assert!(matches!(
+            command,
+            DaemonCommand::Device { device_id, op: DeviceOp::ReceiverPairCandidate { candidate_id } }
+                if device_id == "rx-1" && candidate_id == "aa"
         ));
     }
 

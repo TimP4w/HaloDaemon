@@ -146,6 +146,7 @@ pub const CALLBACKS_V1: &[CallbackContract] = &[
     callback!("set_eq_bands", Capability, "dev, values", "nil"),
     callback!("start_pairing", Capability, "dev, timeout_seconds", "nil"),
     callback!("stop_pairing", Capability, "dev", "nil"),
+    callback!("pair_candidate", Optional, "dev, candidate_id", "nil"),
     callback!("unpair", Capability, "dev, slot", "nil"),
     callback!("pairing_status", Capability, "dev", "PairingStatus"),
     callback!("switch_profile", Capability, "dev, slot", "nil"),

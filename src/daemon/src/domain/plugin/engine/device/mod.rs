@@ -2489,6 +2489,11 @@ impl PairingCapability for LuaDevice {
         self.track(result).await
     }
 
+    async fn pair_candidate(&self, id: &str) -> Result<()> {
+        let result = self.worker()?.pairing_pair_candidate(id).await;
+        self.track(result).await
+    }
+
     /// Runs the plugin's hardware-side unpair. The receiver use case follows
     /// this by reconciling the controller's explicitly owned children, which
     /// removes the departed paired slot from the registry.

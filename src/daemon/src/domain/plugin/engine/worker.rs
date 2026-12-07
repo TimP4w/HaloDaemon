@@ -1313,6 +1313,10 @@ impl PluginHandle {
         self.call("stop_pairing", ()).await
     }
 
+    pub async fn pairing_pair_candidate(&self, id: &str) -> Result<()> {
+        self.call("pair_candidate", id.to_owned()).await
+    }
+
     pub async fn pairing_unpair(&self, slot: u8) -> Result<()> {
         self.call("unpair", slot).await
     }

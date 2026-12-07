@@ -214,9 +214,34 @@ pub enum PairingState {
     #[default]
     Idle,
     Listening,
+    Discovering,
+    Passkey,
     /// During the most recent listening window.
     Paired,
     Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PairingCandidate {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub kind: DeviceType,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PasskeyClick {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct PairingPasskey {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digits: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clicks: Vec<PasskeyClick>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -234,6 +259,10 @@ pub struct PairingStatus {
     pub error: Option<String>,
     pub max_slots: u8,
     pub slots: Vec<PairingSlot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<PairingCandidate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passkey: Option<PairingPasskey>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

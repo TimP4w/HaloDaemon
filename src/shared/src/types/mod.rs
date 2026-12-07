@@ -692,6 +692,40 @@ mod default_tests {
     }
 
     #[test]
+    fn pairing_status_round_trips_candidates_and_passkey() {
+        let status = PairingStatus {
+            state: PairingState::Passkey,
+            error: None,
+            max_slots: 6,
+            slots: vec![],
+            candidates: vec![PairingCandidate {
+                id: "aa".into(),
+                name: "Keys".into(),
+                kind: DeviceType::Keyboard,
+            }],
+            passkey: Some(PairingPasskey {
+                digits: None,
+                clicks: vec![PasskeyClick::Left, PasskeyClick::Right],
+            }),
+        };
+        let wire = serde_json::to_value(&status).unwrap();
+        assert_eq!(wire["state"], json!("passkey"));
+        assert_eq!(wire["passkey"], json!({ "clicks": ["left", "right"] }));
+        let back: PairingStatus = serde_json::from_value(wire).unwrap();
+        assert_eq!(back.candidates, status.candidates);
+        assert_eq!(back.passkey, status.passkey);
+    }
+
+    #[test]
+    fn listening_pairing_status_keeps_its_wire_shape() {
+        let wire = json!({ "state": "listening", "max_slots": 6, "slots": [] });
+        let status: PairingStatus = serde_json::from_value(wire.clone()).unwrap();
+        assert!(status.candidates.is_empty());
+        assert_eq!(status.passkey, None);
+        assert_eq!(serde_json::to_value(&status).unwrap(), wire);
+    }
+
+    #[test]
     fn battery_status_wire_form_is_snake_case() {
         // Lowercase wire form crosses the IPC boundary.
         assert_eq!(
