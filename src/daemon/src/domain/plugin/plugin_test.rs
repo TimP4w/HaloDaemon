@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use crate::domain::device::chain::LightingDivisionAdapter;
 use crate::domain::device::LightingCapability;
+use crate::infrastructure::drivers::transports::hid::ReportFilter;
 use crate::infrastructure::drivers::transports::usb::{UsbCollection, UsbControlResult};
 use crate::infrastructure::drivers::transports::{HidTransport, Transport, TransportEvent};
 use crate::infrastructure::drivers::Metered;
@@ -33,7 +34,9 @@ use super::engine::ffi::{from_lua_err, to_lua_err};
 use super::engine::transport::{AddrScope, RegisterBus};
 use super::engine::transport::{CommandExecutor, CommandRunResult, PluginIo};
 use super::engine::worker::{DevMatch, PluginHandle};
-use super::manifest::{parse_manifest_from_dir, PluginManifest, TransportSpec, UsbConfig};
+use super::manifest::{
+    parse_manifest_from_dir, DeviceSpec, MatchScope, PluginManifest, TransportSpec, UsbConfig,
+};
 use crate::application::bus::data_bus::DataBus;
 use crate::application::bus::data_bus::DataValue;
 use crate::domain::device::chain::LightingDivisionHost;
@@ -56,6 +59,7 @@ use crate::domain::device::RangeCapability;
 use crate::domain::device::SensorCapability;
 use crate::domain::plugin::ResolvedConfig;
 use crate::domain::plugin::ResolvedConfigValue;
+use crate::domain::registry::observers::discovery::DiscoveryHandle;
 #[cfg(target_os = "linux")]
 use crate::infrastructure::drivers::transports::hwmon::HwmonTransport;
 use crate::infrastructure::drivers::transports::serial::SerialControl;
@@ -153,6 +157,7 @@ struct RecordingStream {
     /// Report ids the device's descriptor does not declare; writing one fails
     /// the way the OS refuses it.
     refused_report_ids: Vec<u8>,
+    admitted: ReportFilter,
     /// Serial line-control calls (`set_dtr`/`set_rts`/`send_break`/`flush_input`)
     /// recorded in order, so a serial package's `test.lua` can drive them without
     /// erroring and a future assertion helper can inspect them.
@@ -178,9 +183,14 @@ impl RecordingStream {
             companion,
             write_error,
             refused_report_ids,
+            admitted: ReportFilter::default(),
             serial_ops: Mutex::new(Vec::new()),
             rate: Metered::new((), None),
         }
+    }
+
+    fn admitting(self, admitted: ReportFilter) -> Self {
+        Self { admitted, ..self }
     }
 
     fn refuse_undeclared_report(&self, data: &[u8]) -> Result<()> {
@@ -202,7 +212,9 @@ impl RecordingStream {
     /// Push a report onto the event queue as if a reader thread had received it
     /// unsolicited — lets a test drive `event()` without a real device.
     fn queue_event(&self, data: Vec<u8>) {
-        self.deferred.lock().push_back(data);
+        if self.admitted.admits(&data) {
+            self.deferred.lock().push_back(data);
+        }
     }
 }
 
@@ -218,10 +230,18 @@ impl Transport for RecordingStream {
     }
 
     fn read(&self, _size: usize) -> Result<Vec<u8>> {
-        self.reads
-            .lock()
-            .pop_front()
-            .ok_or_else(|| anyhow::anyhow!("no more scripted reads queued for this device"))
+        let mut reads = self.reads.lock();
+        let mut refused = false;
+        while let Some(report) = reads.pop_front() {
+            if report.is_empty() || self.admitted.admits(&report) {
+                return Ok(report);
+            }
+            refused = true;
+        }
+        if refused {
+            return Ok(Vec::new());
+        }
+        anyhow::bail!("no more scripted reads queued for this device")
     }
 
     fn as_hid(&self) -> Option<&dyn HidTransport> {
@@ -271,7 +291,10 @@ impl HidTransport for RecordingStream {
         self.read(size)
     }
 
-    fn get_input_report(&self, _report_id: u8, size: usize) -> Result<Vec<u8>> {
+    fn get_input_report(&self, report_id: u8, size: usize) -> Result<Vec<u8>> {
+        if !self.admitted.admits(&[report_id]) {
+            anyhow::bail!("input report {report_id:#04x} is not in event_report_ids");
+        }
         self.read(size)
     }
 
@@ -1414,6 +1437,63 @@ fn command_results_from_spec(spec: &Option<Table>) -> Result<Vec<CommandRunResul
 
 /// Build a `LuaDevice` over the plugin's first declared device, wired to a
 /// fresh `RecordingStream`, and return it as a Lua table of methods.
+fn opened_spec<'m>(
+    manifest: &'m PluginManifest,
+    spec_table: Option<&Table>,
+) -> Result<(&'m DeviceSpec, Option<u16>, Option<u16>)> {
+    let first = manifest
+        .devices
+        .first()
+        .context("plugin declares no devices")?;
+    let field =
+        |name: &str| spec_table.and_then(|table| table.get::<Option<u16>>(name).ok().flatten());
+    let (vid, pid) = match &first.transport {
+        TransportSpec::Hid(hid) => (hid.vid, hid.pids.first().copied()),
+        TransportSpec::Usb(usb) => (Some(usb.vid), usb.pids.first().copied()),
+        _ => return Ok((first, None, field("pid"))),
+    };
+    let (vid, pid) = (field("vid").or(vid), field("pid").or(pid));
+    let (usage_page, usage) = (field("usage_page"), field("usage"));
+    let interface =
+        spec_table.and_then(|table| table.get::<Option<i32>>("interface").ok().flatten());
+    let serial = spec_table.and_then(|table| table.get::<Option<String>>("serial").ok().flatten());
+    let accepts = |spec: &DeviceSpec| {
+        let handle = match &spec.transport {
+            TransportSpec::Hid(hid) => DiscoveryHandle::Hid {
+                vid: vid.unwrap_or_default(),
+                pid: pid.unwrap_or_default(),
+                path: "",
+                serial: None,
+                idx: 0,
+                usage_page: usage_page.unwrap_or_default(),
+                usage: usage.unwrap_or_default(),
+                interface_number: interface.or(hid.interface),
+            },
+            TransportSpec::Usb(usb) => DiscoveryHandle::UsbNonHid {
+                vid: vid.unwrap_or_default(),
+                pid: pid.unwrap_or_default(),
+                bus: 0,
+                address: 0,
+                port_path: &[],
+                serial: serial.as_deref().or(usb.serial.as_deref()),
+                interface_number: match interface.map(u8::try_from) {
+                    Some(Ok(interface)) => interface,
+                    Some(Err(_)) => return false,
+                    None => usb.interface,
+                },
+            },
+            _ => return false,
+        };
+        spec.matches(&handle)
+    };
+    let spec = manifest.device_accepting(accepts).with_context(|| {
+        format!(
+            "no `devices:` entry matches the opened identity (vid {vid:#06x?}, pid {pid:#06x?}, usage_page {usage_page:#06x?}, usage {usage:#06x?}, interface {interface:?})"
+        )
+    })?;
+    Ok((spec, vid, pid))
+}
+
 fn open_device(
     lua: &Lua,
     manifest: &PluginManifest,
@@ -1421,10 +1501,7 @@ fn open_device(
     data_bus: Arc<DataBus>,
     spec_table: Option<Table>,
 ) -> Result<Table> {
-    let spec = manifest
-        .devices
-        .first()
-        .context("plugin declares no devices")?;
+    let (spec, vid, pid) = opened_spec(manifest, spec_table.as_ref())?;
     if !matches!(
         spec.transport.kind(),
         "hid" | "tcp" | "usb" | "command" | "smbus"
@@ -1451,30 +1528,34 @@ fn open_device(
                 .flatten()
         })
         .unwrap_or_default();
-    let recording = Arc::new(RecordingStream::with_options(
-        reads_from_spec(&spec_table),
-        companion,
-        write_error,
-        refused_report_ids,
-    ));
+    let event_report_ids = spec_table
+        .as_ref()
+        .and_then(|table| {
+            table
+                .get::<Option<Vec<u8>>>("event_report_ids")
+                .ok()
+                .flatten()
+        })
+        .or_else(|| spec.hid().and_then(|hid| hid.event_report_ids.clone()));
+    let recording = Arc::new(
+        RecordingStream::with_options(
+            reads_from_spec(&spec_table),
+            companion,
+            write_error,
+            refused_report_ids,
+        )
+        .admitting(ReportFilter::new(event_report_ids)),
+    );
     let smbus_written = Arc::new(Mutex::new(Vec::new()));
     let usb_recording = manifest
         .transports
         .usb
         .clone()
         .map(|config| Arc::new(RecordingUsb::new(config, reads_from_spec(&spec_table))));
-    let (spec_vid, spec_pid) = match &spec.transport {
-        TransportSpec::Hid(hid) => (hid.vid, hid.pids.first().copied()),
-        TransportSpec::Usb(usb) => (Some(usb.vid), usb.pids.first().copied()),
-        _ => (None, None),
-    };
-    let pid = spec_table
-        .as_ref()
-        .and_then(|table| table.get::<Option<u16>>("pid").ok().flatten())
-        .or(spec_pid);
     let key = spec_table
         .as_ref()
         .and_then(|table| table.get::<Option<String>>("key").ok().flatten());
+    let is_child = key.is_some();
     let hid_usage = |field: &str, declared: Option<u16>| {
         spec_table
             .as_ref()
@@ -1483,6 +1564,10 @@ fn open_device(
     };
     let usage_page = hid_usage("usage_page", spec.hid().and_then(|hid| hid.usage_page));
     let usage = hid_usage("usage", spec.hid().and_then(|hid| hid.usage));
+    let vendor_wide = spec_table
+        .as_ref()
+        .and_then(|table| table.get::<Option<bool>>("vendor_wide").ok().flatten())
+        .unwrap_or(spec.match_scope() == MatchScope::VendorWide);
     let smbus_addr = spec
         .smbus()
         .and_then(|smbus| smbus.addresses.first())
@@ -1491,10 +1576,11 @@ fn open_device(
         transport: spec.transport.kind().to_owned(),
         bus: spec.smbus().map(|smbus| smbus.bus.clone()),
         addr: smbus_addr,
-        vid: spec_vid,
+        vid,
         pid,
         usage_page,
         usage,
+        vendor_wide,
         index: None,
         key,
         name: None,
@@ -1535,7 +1621,7 @@ fn open_device(
         let mut device = LuaDevice::new(LuaDeviceParts {
             id: DeviceId::sanitized("plugin-test"),
             manifest,
-            spec: Some(spec),
+            spec: (!is_child).then_some(spec),
             notify: std::sync::Weak::new(),
             runtime: Some(Arc::new(parking_lot::Mutex::new(
                 super::engine::device::RuntimeState::OpeningTransport,
@@ -2457,15 +2543,28 @@ mod tests {
         assert_eq!(written[0].data, vec![0x11, 1]);
     }
 
-    fn write_fixture(dir: &Path, test_lua: &str) {
-        std::fs::create_dir_all(dir).unwrap();
-        std::fs::write(
-            dir.join("plugin.yaml"),
-            "id: fixture\nversion: 1.0.0\napi: \"1.0\"\ndevices:\n  - vendor: x\n    model: y\n    match:\n      hid: { vid: 1, pid: 2 }\ntransports:\n  hid: { report_size: 64, timeout_ms: 1000 }\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("main.lua"),
+    const FIXTURE_MANIFEST: &str = "id: fixture\nversion: 1.0.0\napi: \"1.0\"\ndevices:\n  - vendor: x\n    model: y\n    match:\n      hid: { vid: 1, pid: 2 }\ntransports:\n  hid: { report_size: 64, timeout_ms: 1000 }\n";
+
+    fn run_package(manifest: &str, main_lua: &str, test_lua: Option<&str>) -> i32 {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("fixture");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("plugin.yaml"), manifest).unwrap();
+        std::fs::write(dir.join("main.lua"), main_lua).unwrap();
+        if let Some(test_lua) = test_lua {
+            std::fs::write(dir.join("test.lua"), test_lua).unwrap();
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        run(runtime.handle().clone(), &dir).unwrap()
+    }
+
+    fn run_fixture(test_lua: &str) -> i32 {
+        run_package(
+            FIXTURE_MANIFEST,
             r#"return {
                 initialize = function(dev) return true end,
                 apply = function(dev, state)
@@ -2475,65 +2574,28 @@ mod tests {
                     end
                 end,
             }"#,
+            Some(test_lua),
         )
-        .unwrap();
-        std::fs::write(dir.join("test.lua"), test_lua).unwrap();
-    }
-
-    fn run_fixture(test_lua: &str) -> i32 {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("fixture");
-        write_fixture(&dir, test_lua);
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        let handle = runtime.handle().clone();
-        run(handle, &dir).unwrap()
     }
 
     #[test]
     fn harness_injects_inspects_and_invalidates_shared_data() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("fixture");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("plugin.yaml"),
-            "id: fixture\nversion: 1.0.0\napi: \"1.0\"\nprovides:\n  - { key: fixture.current, stale_after_ms: 60000, min_notify_interval_ms: 250 }\nconsumes: [host.sensors.*]\ndevices:\n  - vendor: x\n    model: y\n    match: { hid: { vid: 1, pid: 2 } }\ntransports:\n  hid: {}\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("main.lua"),
-            "return { initialize = function(_) halod.publish('fixture.current', { ok = true }); return true end }",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("test.lua"),
-            "return function(h)\n  h:inject_data('host.sensors.aa', { value = 42 })\n  local dev = h:open(); h:assert(dev:initialize(), 'initialized')\n  h:assert_eq(h:data_record('fixture.current').value.ok, true, 'published record')\n  h:assert_eq(h:data_record('host.sensors.aa').value.value, 42, 'injected record')\n  h:invalidate_data('host.sensors.aa')\n  h:assert_eq(h:data_record('host.sensors.aa').status, 'unavailable', 'invalidated record')\nend",
-        )
-        .unwrap();
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        assert_eq!(run(runtime.handle().clone(), &dir).unwrap(), 0);
+        assert_eq!(
+            run_package(
+                "id: fixture\nversion: 1.0.0\napi: \"1.0\"\nprovides:\n  - { key: fixture.current, stale_after_ms: 60000, min_notify_interval_ms: 250 }\nconsumes: [host.sensors.*]\ndevices:\n  - vendor: x\n    model: y\n    match: { hid: { vid: 1, pid: 2 } }\ntransports:\n  hid: {}\n",
+                "return { initialize = function(_) halod.publish('fixture.current', { ok = true }); return true end }",
+                Some("return function(h)\n  h:inject_data('host.sensors.aa', { value = 42 })\n  local dev = h:open(); h:assert(dev:initialize(), 'initialized')\n  h:assert_eq(h:data_record('fixture.current').value.ok, true, 'published record')\n  h:assert_eq(h:data_record('host.sensors.aa').value.value, 42, 'injected record')\n  h:invalidate_data('host.sensors.aa')\n  h:assert_eq(h:data_record('host.sensors.aa').status, 'unavailable', 'invalidated record')\nend"),
+            ),
+            0
+        );
     }
 
     #[test]
     fn harness_drives_candidate_pairing_through_passkey_to_paired() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("fixture");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("plugin.yaml"),
-            "id: fixture\nversion: 1.0.0\napi: \"1.1\"\ncapabilities: [pairing]\ndevices:\n  - vendor: x\n    model: y\n    match: { hid: { vid: 1, pid: 2 } }\ntransports:\n  hid: {}\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("main.lua"),
-            r#"local status = { state = "idle", max_slots = 6, slots = {} }
+        assert_eq!(
+            run_package(
+                "id: fixture\nversion: 1.0.0\napi: \"1.1\"\ncapabilities: [pairing]\ndevices:\n  - vendor: x\n    model: y\n    match: { hid: { vid: 1, pid: 2 } }\ntransports:\n  hid: {}\n",
+                r#"local status = { state = "idle", max_slots = 6, slots = {} }
             return {
                 start_pairing = function(dev, timeout)
                     status = { state = "discovering", max_slots = 6, slots = {}, candidates = {
@@ -2551,11 +2613,7 @@ mod tests {
                 unpair = function(dev, slot) end,
                 pairing_status = function(dev) return status end,
             }"#,
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("test.lua"),
-            r#"return function(h)
+                Some(r#"return function(h)
                 local dev = h:open()
                 h:assert(dev:initialize(), "initialized")
                 dev:start_pairing(30)
@@ -2569,52 +2627,122 @@ mod tests {
                 h:assert_eq(passkey.candidates, nil, "candidates cleared")
                 dev:stop_pairing()
                 h:assert_eq(dev:pairing_status().state, "paired", "paired")
-            end"#,
-        )
-        .unwrap();
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        assert_eq!(run(runtime.handle().clone(), &dir).unwrap(), 0);
+            end"#),
+            ),
+            0
+        );
     }
 
     #[test]
     fn dev_match_carries_the_matched_usage_and_read_any_returns_a_long_report() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("fixture");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("plugin.yaml"),
-            "id: fixture\nversion: 1.0.0\napi: \"1.1\"\ndevices:\n  - vendor: x\n    model: y\n    match: { hid: { vid: 0x046d, usage_page: 0xff43, usage: 0x0202 } }\ntransports:\n  hid: {}\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("main.lua"),
-            r#"return { initialize = function(dev)
+        assert_eq!(
+            run_package(
+                "id: fixture\nversion: 1.0.0\napi: \"1.1\"\ndevices:\n  - vendor: x\n    model: y\n    match: { hid: { vid: 0x046d, usage_page: 0xff43, usage: 0x0202 } }\ntransports:\n  hid: {}\n",
+                r#"return { initialize = function(dev)
                 local report = dev.transport:read_any(64)
                 return { ok = dev.match.usage_page == 0xff43 and dev.match.usage == 0x0202
                     and dev.match.pid == nil and #report == 64 }
             end }"#,
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("test.lua"),
-            r#"return function(h)
+                Some(r#"return function(h)
                 local report = {}
                 for i = 1, 64 do report[i] = i end
                 h:assert(h:open({ reads = { report } }):initialize(), "declared usage")
-                h:assert(not h:open({ reads = { report }, usage_page = 0x0001 }):initialize(), "overridden usage")
-            end"#,
-        )
-        .unwrap();
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        assert_eq!(run(runtime.handle().clone(), &dir).unwrap(), 0);
+                h:assert(not pcall(h.open, h, { reads = { report }, usage_page = 0x0001 }), "undeclared usage page")
+            end"#),
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn a_vendor_wide_match_is_flagged_and_sees_only_its_event_report_ids() {
+        assert_eq!(
+            run_package(
+                "id: fixture\nversion: 1.0.0\napi: \"1.1\"\ndevices:\n  - vendor: x\n    model: y\n    match: { hid: { vid: 0x046d, usage_page: 0xff43, usage: 0x0202, event_report_ids: [0x11] } }\ntransports:\n  hid: {}\n",
+                r#"return {
+                initialize = function(dev)
+                    local report = dev.transport:read_any(64)
+                    local typed = pcall(function() return dev.transport:get_input_report(0x01, 8) end)
+                    return { ok = dev.match.vendor_wide and report:byte(1) == 0x11 and not typed }
+                end,
+                event = function(dev, event)
+                    dev.transport:write(string.char(0xEE) .. event.report:sub(1, 1))
+                end,
+            }"#,
+                Some(r#"return function(h)
+                local reads = { { 0x01, 0x00, 0x04 }, { 0x11, 0xff, 0x22 } }
+                local dev = h:open({ reads = reads })
+                h:assert(dev:initialize(), "typing skipped on read, vendor-wide flagged")
+                dev:queue_event({ 0x01, 0x00, 0x05 })
+                dev:queue_event({ 0x11, 0xff, 0x23 })
+                dev:pump_events()
+                h:assert_eq(#dev:writes(), 1, "one admitted event")
+                h:assert_eq(dev:writes()[1].data, { 0xEE, 0x11 }, "the admitted report")
+                h:assert(not h:open({ reads = reads, vendor_wide = false }):initialize(), "overridden flag")
+            end"#),
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn open_builds_the_device_from_the_entry_the_opened_identity_matches() {
+        assert_eq!(
+            run_package(
+                "id: fixture\nversion: 1.0.0\napi: \"1.1\"\ndevices:\n  - vendor: x\n    model: any\n    match: { hid: { vid: 0x046d, usage_page: 0xff43, usage: 0x0202, event_report_ids: [0x11] } }\n  - vendor: x\n    model: light\n    match: { hid: { vid: 0x046d, pid: 0xc900, interface: 2, usage_page: 0xff00, event_report_ids: [0x10] } }\ntransports:\n  hid: {}\n",
+                r#"return { initialize = function(dev)
+                local report = dev.transport:read_any(64)
+                dev.transport:write(string.char(dev.match.vendor_wide and 1 or 0,
+                    (dev.match.usage_page or 0) & 0xff, (dev.match.usage or 0) & 0xff, report:byte(1) or 0))
+                return true
+            end }"#,
+                Some(r#"return function(h)
+                local function opened(spec)
+                    spec.reads = { { 0x10, 0x0a }, { 0x11, 0x0b } }
+                    local dev = h:open(spec)
+                    dev:initialize()
+                    return dev:writes()[1].data
+                end
+                h:assert_eq(opened({ pid = 0xc900 }), { 0, 0x00, 0, 0x10 }, "entry naming the pid")
+                h:assert_eq(opened({ pid = 0xc900, interface = 2 }), { 0, 0x00, 0, 0x10 }, "declared interface")
+                h:assert_eq(opened({ pid = 0xc900, interface = 1 }), { 1, 0x43, 0x02, 0x11 }, "other interface falls to vendor-wide")
+                h:assert_eq(opened({ pid = 0xb023 }), { 1, 0x43, 0x02, 0x11 }, "vendor-wide entry")
+                h:assert_eq(opened({}), { 1, 0x43, 0x02, 0x11 }, "default identity")
+                h:assert_eq(opened({ pid = 0xc900, usage = 7, vendor_wide = true, event_report_ids = { 0x11 } }),
+                    { 1, 0x00, 7, 0x11 }, "overrides win over the matched entry")
+                for _, spec in ipairs({ { vid = 0x1234 }, { pid = 0xc900, usage_page = 0x0001 } }) do
+                    local ok, err = pcall(h.open, h, spec)
+                    h:assert(not ok and tostring(err):find("no `devices:` entry matches", 1, true), "unmatched identity")
+                end
+            end"#),
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn scripted_empty_reads_reach_the_plugin_through_a_report_filter() {
+        assert_eq!(
+            run_package(
+                "id: fixture\nversion: 1.0.0\napi: \"1.1\"\ndevices:\n  - vendor: x\n    model: y\n    match: { hid: { vid: 1, pid: 2, event_report_ids: [0x11] } }\ntransports:\n  hid: {}\n",
+                r#"return { initialize = function(dev)
+                local seen = {}
+                for _ = 1, 4 do
+                    local report = dev.transport:read(64)
+                    seen[#seen + 1] = #report == 0 and 0 or report:byte(1)
+                end
+                local exhausted = not pcall(function() return dev.transport:read(64) end)
+                dev.transport:write(string.char(table.unpack(seen)) .. string.char(exhausted and 1 or 0))
+                return true
+            end }"#,
+                Some(r#"return function(h)
+                local dev = h:open({ reads = { {}, { 0x01, 1 }, {}, { 0x01, 2 }, { 0x11, 3 }, { 0x01, 4 } } })
+                h:assert(dev:initialize(), "initialized")
+                h:assert_eq(dev:writes()[1].data, { 0, 0, 0x11, 0, 1 }, "silent windows kept, refused reports dropped")
+            end"#),
+            ),
+            0
+        );
     }
 
     #[test]
@@ -2655,17 +2783,10 @@ mod tests {
 
     #[test]
     fn integration_harness_drives_pairing_response_headers_and_child_close() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("fixture");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("plugin.yaml"),
-            "id: fixture\nversion: 1.0.0\napi: \"1.0\"\ntype: integration\ncapabilities: [lighting]\ntransports:\n  http:\n    origins: [\"https://api.example.com\"]\n    methods: [GET, PUT]\nconfig:\n  fields:\n    - { key: token, label: Token, secure: true }\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("main.lua"),
-            r#"local function call(method, path)
+        assert_eq!(
+            run_package(
+                "id: fixture\nversion: 1.0.0\napi: \"1.0\"\ntype: integration\ncapabilities: [lighting]\ntransports:\n  http:\n    origins: [\"https://api.example.com\"]\n    methods: [GET, PUT]\nconfig:\n  fields:\n    - { key: token, label: Token, secure: true }\n",
+                r#"local function call(method, path)
                 return halod.http:request({ method = method, origin = "https://api.example.com", path = path })
             end
             return {
@@ -2679,11 +2800,7 @@ mod tests {
                 end,
                 close_child = function(dev) call("PUT", "/closed/" .. dev.match.key) end,
             }"#,
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("test.lua"),
-            r#"return function(h)
+                Some(r#"return function(h)
                 local dev = h:open_integration()
                 dev:queue_http_response({ status = 200, headers = { ["x-token"] = "secret" } })
                 local paired = dev:pair({ config = {} })
@@ -2692,50 +2809,23 @@ mod tests {
                 dev:open_controller(0):close()
                 local requests = dev:http_requests()
                 h:assert_eq(requests[#requests].path, "/closed/a", "child close runs its hook")
-            end"#,
-        )
-        .unwrap();
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        assert_eq!(run(runtime.handle().clone(), &dir).unwrap(), 0);
+            end"#),
+            ),
+            0
+        );
     }
 
     #[test]
     fn missing_test_lua_is_a_skip_not_a_failure() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("fixture");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("plugin.yaml"),
-            "id: fixture\nversion: 1.0.0\napi: \"1.0\"\ndevices:\n  - vendor: x\n    model: y\n    match:\n      hid: { vid: 1, pid: 2 }\ntransports:\n  hid: { report_size: 64, timeout_ms: 1000 }\n",
-        )
-        .unwrap();
-        std::fs::write(dir.join("main.lua"), "return {}").unwrap();
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        let handle = runtime.handle().clone();
-        assert_eq!(run(handle, &dir).unwrap(), 0);
+        assert_eq!(run_package(FIXTURE_MANIFEST, "return {}", None), 0);
     }
 
     #[test]
     fn command_fixture_provides_structured_results_to_plugins() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("command_fixture");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("plugin.yaml"),
-            "id: command_fixture\nversion: 1.0.0\napi: \"1.0\"\ntype: integration\ntransports:\n  command:\n    commands: [nvidia-smi]\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("main.lua"),
-            r#"return {
+        assert_eq!(
+            run_package(
+                "id: fixture\nversion: 1.0.0\napi: \"1.0\"\ntype: integration\ntransports:\n  command:\n    commands: [nvidia-smi]\n",
+                r#"return {
                 enumerate_controllers = function(dev)
                     local result = dev.transport:run("nvidia-smi", { "arg" })
                     return {{
@@ -2747,11 +2837,7 @@ mod tests {
                     }}
                 end,
             }"#,
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("test.lua"),
-            r#"return function(h)
+                Some(r#"return function(h)
                 local dev = h:open_integration({ command_results = {{
                     success = false, exit_code = 23, stdout = "partial",
                     stderr = "failure detail", timed_out = true,
@@ -2762,14 +2848,9 @@ mod tests {
                 h:assert_eq(result.key, "partial", "stdout is structured")
                 h:assert_eq(result.name, "failure detail", "stderr is structured")
                 h:assert_eq(result.serial, "true", "timeout is structured")
-            end"#,
-        )
-        .unwrap();
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        assert_eq!(run(runtime.handle().clone(), &dir).unwrap(), 0);
+            end"#),
+            ),
+            0
+        );
     }
 }

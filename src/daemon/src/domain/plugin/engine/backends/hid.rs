@@ -12,7 +12,9 @@ use crate::domain::plugin::engine::transport::{
 use crate::domain::plugin::manifest::{DeviceSpec, PluginManifest};
 use crate::domain::plugin::ResolvedConfig;
 use crate::domain::registry::observers::discovery::DiscoveryHandle;
-use crate::infrastructure::drivers::transports::hid::{physical_path_stem, HidTransport};
+use crate::infrastructure::drivers::transports::hid::{
+    physical_path_stem, HidTransport, ReportFilter,
+};
 use crate::infrastructure::drivers::transports::usb::UsbCollection;
 use crate::infrastructure::drivers::transports::usb::UsbSelector;
 
@@ -98,6 +100,12 @@ fn open(
     } else {
         HidTransport::open(path, report_size, hid.timeout_ms, hid.feature_report, limit)?
     };
+    let transport = transport.admitting(ReportFilter::new(
+        manifest
+            .device_for(handle)
+            .and_then(DeviceSpec::hid)
+            .and_then(|hid| hid.event_report_ids.clone()),
+    ));
     let usb = if manifest.transports.usb.is_some() {
         Some(super::usb::open_usb(
             manifest,

@@ -192,6 +192,8 @@ pub struct DevMatch {
     /// HID collection usage of the matched node; `None` when hidapi reports zero.
     pub usage_page: Option<u16>,
     pub usage: Option<u16>,
+    /// Matched by a device entry that names no product id.
+    pub vendor_wide: bool,
     /// The controller index for an integration child, so the shared script can
     /// route a capability call to the right remote controller. `None` for a
     /// directly-matched device (there's only one).
@@ -1748,6 +1750,8 @@ fn build_match_table(lua: &Lua, m: &DevMatch) -> Result<Table> {
         t.set("usage", usage)
             .map_err(|e| lua_err("match.usage", e))?;
     }
+    t.set("vendor_wide", m.vendor_wide)
+        .map_err(|e| lua_err("match.vendor_wide", e))?;
     if let Some(index) = m.index {
         t.set("index", index)
             .map_err(|e| lua_err("match.index", e))?;

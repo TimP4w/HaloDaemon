@@ -1081,8 +1081,6 @@ impl LuaDevice {
         }
     }
 
-    /// Set the weak self-reference (children need the parent as a `FanHub`).
-    /// Called from `build_device` inside `Arc::new_cyclic`.
     fn remember_rejection(&self) {
         let Some(LocationKey::HidPath(path)) =
             self.identity.get().and_then(|i| i.location.as_ref())
@@ -1098,6 +1096,8 @@ impl LuaDevice {
         let _ = self.identity.set(identity);
     }
 
+    /// Set the weak self-reference (children need the parent as a `FanHub`).
+    /// Called from `build_device` inside `Arc::new_cyclic`.
     pub(in crate::domain::plugin) fn set_self_ref(&mut self, weak: Weak<LuaDevice>) {
         self.self_ref = weak;
     }

@@ -211,7 +211,7 @@ pub const TABLES_V1: &[TableContract] = &[
     },
     TableContract {
         name: "dev.match",
-        fields: "transport; bus?; addr?; vid?; pid?; usage_page?; usage?; index?; key?; name?; declared extra fields",
+        fields: "transport; bus?; addr?; vid?; pid?; usage_page?; usage?; vendor_wide; index?; key?; name?; declared extra fields",
     },
     TableContract {
         name: "Event",

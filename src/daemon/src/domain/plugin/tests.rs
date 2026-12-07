@@ -28,7 +28,8 @@ async fn transport_open_attempt_resets_have_the_right_scope() {
 
     registry.reset_transport_open_failures_for(&"plug_a".parse().unwrap());
     {
-        let failures = registry.transport_open_failures.read();
+        let episode = registry.open_episode.read();
+        let failures = &episode.failures;
         assert!(!failures.keys().any(|(plugin_id, _)| plugin_id == "plug_a"));
         assert!(failures.contains_key(&("other".parse().unwrap(), "other-1".parse().unwrap())));
     }
@@ -42,7 +43,7 @@ async fn transport_open_attempt_resets_have_the_right_scope() {
     );
 
     registry.reset_transport_open_failures();
-    assert!(registry.transport_open_failures.read().is_empty());
+    assert!(registry.open_episode.read().failures.is_empty());
     assert!(queue_recovery(&registry, &"other".parse().unwrap()));
 }
 
@@ -58,8 +59,8 @@ fn transport_open_failures_back_off_between_attempts() {
 
     // ...but only until the backoff elapses.
     let age = |registry: &super::Registry| {
-        let mut failures = registry.transport_open_failures.write();
-        let streak = failures.get_mut(&key).unwrap();
+        let mut episode = registry.open_episode.write();
+        let streak = episode.failures.get_mut(&key).unwrap();
         let then = tokio::time::Instant::now() - super::TRANSPORT_OPEN_BACKOFF;
         let mut aged = FailureStreak::first(then);
         for _ in 1..streak.failures() {
@@ -447,13 +448,13 @@ async fn the_restore_scope_covers_its_own_task_only() {
     assert!(!super::restore_in_flight(), "the scope ends with the pass");
 }
 
-fn write_rejecting_hid_plugin(root: &std::path::Path, id: &str) {
+fn write_rejecting_hid_plugin(root: &std::path::Path, id: &str, hid_match: &str) {
     let dir = root.join(id);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("plugin.yaml"),
         format!(
-            "id: {id}\nversion: 1.0.0\napi: \"1.1\"\ncapabilities: [lighting]\ntransports:\n  hid: {{}}\ndevices:\n  - vendor: Acme\n    model: Any\n    match:\n      hid: {{ vid: 0x1234, pid: 0x5678 }}\n"
+            "id: {id}\nversion: 1.0.0\napi: \"1.1\"\ncapabilities: [lighting]\ntransports:\n  hid: {{}}\ndevices:\n  - vendor: Acme\n    model: Any\n    match:\n      hid: {{ {hid_match} }}\n"
         ),
     )
     .unwrap();
@@ -463,6 +464,9 @@ fn write_rejecting_hid_plugin(root: &std::path::Path, id: &str) {
     )
     .unwrap();
 }
+
+const PRODUCT_MATCH: &str = "vid: 0x1234, pid: 0x5678";
+const VENDOR_WIDE_MATCH: &str = "vid: 0x1234, usage_page: 0xff43";
 
 fn hid_handle(path: &str) -> crate::domain::registry::observers::discovery::DiscoveryHandle<'_> {
     crate::domain::registry::observers::discovery::DiscoveryHandle::Hid {
@@ -480,11 +484,11 @@ fn hid_handle(path: &str) -> crate::domain::registry::observers::discovery::Disc
 #[tokio::test]
 async fn a_rejected_hid_node_is_not_opened_again_until_it_disappears() {
     let root = tempfile::tempdir().unwrap();
-    write_rejecting_hid_plugin(root.path(), "picky");
+    write_rejecting_hid_plugin(root.path(), "picky", PRODUCT_MATCH);
     let app = test_support::app_with(vec![]);
     app.registry.load_dir(root.path());
     let plugin: PluginId = "picky".parse().unwrap();
-    let opens = || app.registry.transport_open_failures.read().len();
+    let opens = || app.registry.open_episode.read().failures.len();
 
     app.registry
         .note_init_rejection(&plugin, "/dev/hidraw-gone");
@@ -503,7 +507,7 @@ async fn a_rejected_hid_node_is_not_opened_again_until_it_disappears() {
         .make_device(&app, &hid_handle("/dev/hidraw-gone"))
         .is_none());
     assert_eq!(opens(), 1, "a node that reappears is opened again");
-    assert_eq!(app.registry.init_rejections.read().len(), 1);
+    assert_eq!(app.registry.open_episode.read().rejections.len(), 1);
 }
 
 #[test]
@@ -522,4 +526,76 @@ fn retry_boundaries_forget_init_rejections() {
 
     registry.reset_transport_open_failures();
     assert!(!registry.init_rejected(&other, &hid_handle("/dev/hidraw1")));
+}
+
+fn tried_plugins(app: &crate::application::state::AppState) -> Vec<String> {
+    let mut tried: Vec<String> = app
+        .registry
+        .open_episode
+        .read()
+        .failures
+        .keys()
+        .map(|(plugin_id, _)| plugin_id.to_string())
+        .collect();
+    tried.sort();
+    tried
+}
+
+#[tokio::test]
+async fn a_plugin_naming_the_product_is_offered_the_node_before_a_vendor_wide_one() {
+    let root = tempfile::tempdir().unwrap();
+    write_rejecting_hid_plugin(root.path(), "a_catch_all", VENDOR_WIDE_MATCH);
+    write_rejecting_hid_plugin(root.path(), "z_product", PRODUCT_MATCH);
+    let app = test_support::app_with(vec![]);
+    app.registry.load_dir(root.path());
+    let loaded: Vec<String> = app
+        .registry
+        .snapshot()
+        .manifests
+        .iter()
+        .map(|m| m.plugin_id.to_string())
+        .collect();
+    assert_eq!(loaded, ["a_catch_all", "z_product"]);
+
+    assert!(app
+        .registry
+        .make_device(&app, &hid_handle("/dev/hidraw-missing"))
+        .is_none());
+    assert_eq!(tried_plugins(&app), ["z_product"]);
+}
+
+#[tokio::test]
+async fn a_rejecting_plugin_passes_the_node_to_the_next_match() {
+    let root = tempfile::tempdir().unwrap();
+    write_rejecting_hid_plugin(root.path(), "a_first", VENDOR_WIDE_MATCH);
+    write_rejecting_hid_plugin(root.path(), "b_second", VENDOR_WIDE_MATCH);
+    let app = test_support::app_with(vec![]);
+    app.registry.load_dir(root.path());
+    app.registry
+        .note_init_rejection(&"a_first".parse().unwrap(), "/dev/hidraw-missing");
+
+    assert!(app
+        .registry
+        .make_device(&app, &hid_handle("/dev/hidraw-missing"))
+        .is_none());
+    assert_eq!(tried_plugins(&app), ["b_second"]);
+}
+
+#[test]
+fn match_scope_reports_the_narrowest_enabled_match() {
+    let root = tempfile::tempdir().unwrap();
+    write_rejecting_hid_plugin(root.path(), "catch_all", VENDOR_WIDE_MATCH);
+    let registry = super::Registry::default();
+    registry.load_dir(root.path());
+    let handle = hid_handle("/dev/hidraw0");
+    assert_eq!(
+        registry.match_scope(&handle),
+        Some(super::MatchScope::VendorWide)
+    );
+    write_rejecting_hid_plugin(root.path(), "product", PRODUCT_MATCH);
+    registry.load_dir(root.path());
+    assert_eq!(
+        registry.match_scope(&handle),
+        Some(super::MatchScope::Product)
+    );
 }
