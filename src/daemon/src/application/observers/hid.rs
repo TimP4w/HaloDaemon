@@ -7,6 +7,8 @@ use tokio::time::Instant;
 
 use crate::application::usecases::registry::registration;
 use crate::application::usecases::registry::runtime;
+use crate::domain::plugin::MatchScope;
+use crate::domain::registry::identity::normalize_hid_path;
 use crate::infrastructure::drivers::transports::hid::physical_path_stem;
 use crate::util::backoff::{respawn_wait, FailureStreak};
 use crate::{
@@ -61,6 +63,10 @@ pub async fn hotplug_monitor(app: Arc<AppState>) {
             .map(|i| hid_key(i.vid, i.pid, &i.serial, &i.path))
             .collect();
         let tracked_keys: HashSet<String> = app.hid.keys().await;
+        let live_paths: HashSet<String> =
+            live.iter().map(|i| normalize_hid_path(&i.path)).collect();
+        app.registry
+            .retain_init_rejections(|path| live_paths.contains(path));
 
         for key in tracked_keys
             .difference(&live_keys)
@@ -74,7 +80,7 @@ pub async fn hotplug_monitor(app: Arc<AppState>) {
         let tracked_keys: HashSet<String> = app.hid.keys().await;
 
         let revision = app.device_registry.revision();
-        let picked = pick_hid_devices(|probe| app.registry.has_match(probe), &live);
+        let picked = pick_hid_devices(|probe| app.registry.match_scope(probe), &live);
         for (info, idx) in devices_to_register(&picked, &tracked_keys) {
             let serial_opt = (!info.serial.is_empty()).then_some(info.serial.as_str());
             add_hid_device(
@@ -114,7 +120,7 @@ async fn discover(app: Arc<AppState>) -> Result<()> {
     // Skip already-registered devices so a rescan never opens a second handle to
     // hardware in use (a rival listener corrupts HID++ messaging for both).
     let tracked_keys: HashSet<String> = app.hid.keys().await;
-    let picked = pick_hid_devices(|probe| app.registry.has_match(probe), &entries);
+    let picked = pick_hid_devices(|probe| app.registry.match_scope(probe), &entries);
     for (info, idx) in devices_to_register(&picked, &tracked_keys) {
         log::debug!(
             "Checking HID {:04x}:{:04x} path={} iface={}",
@@ -189,13 +195,12 @@ impl From<&hidapi::DeviceInfo> for HidDeviceInfo {
 /// Resolve enumerated HID entries to one entry per physical device,
 /// keyed by [`hid_key`].
 ///
-/// Filters entries through `is_recognized`. When multiple entries exist for one
-/// physical device (Windows HID collections), the one whose usage_page/usage
-/// satisfies a match is preferred; otherwise the first entry in the group
-/// wins. Result order follows enumeration first-occurrence so device `idx`
-/// assignment stays stable.
+/// Keeps entries `match_scope` recognises. When several collections of one
+/// physical device are recognised, the first matched by a spec naming its
+/// product wins over vendor-wide matches. Result order follows enumeration
+/// first-occurrence so device `idx` assignment stays stable.
 fn pick_hid_devices(
-    is_recognized: impl Fn(&DiscoveryHandle<'_>) -> bool,
+    match_scope: impl Fn(&DiscoveryHandle<'_>) -> Option<MatchScope>,
     entries: &[HidDeviceInfo],
 ) -> Vec<&HidDeviceInfo> {
     let make_probe = |e: &HidDeviceInfo| DiscoveryHandle::Hid {
@@ -210,31 +215,26 @@ fn pick_hid_devices(
     };
 
     let mut order: Vec<String> = Vec::new();
-    let mut groups: HashMap<String, Vec<&HidDeviceInfo>> = HashMap::new();
+    let mut best: HashMap<String, (MatchScope, &HidDeviceInfo)> = HashMap::new();
 
     for e in entries {
-        let probe = make_probe(e);
-        if !is_recognized(&probe) {
+        let Some(scope) = match_scope(&make_probe(e)) else {
             continue;
-        }
+        };
         let key = hid_key(e.vid, e.pid, &e.serial, &e.path);
-        if !groups.contains_key(&key) {
-            order.push(key.clone());
+        match best.get(&key) {
+            None => {
+                order.push(key.clone());
+                best.insert(key, (scope, e));
+            }
+            Some((kept, _)) if scope > *kept => {
+                best.insert(key, (scope, e));
+            }
+            Some(_) => {}
         }
-        groups.entry(key).or_default().push(e);
     }
 
-    order
-        .into_iter()
-        .map(|key| {
-            let candidates = &groups[&key];
-            candidates
-                .iter()
-                .copied()
-                .find(|e| is_recognized(&make_probe(e)))
-                .unwrap_or(candidates[0])
-        })
-        .collect()
+    order.into_iter().map(|key| best[&key].1).collect()
 }
 
 /// Tracking key of one physical HID device: `vid:pid:serial`, or for a device
@@ -482,8 +482,9 @@ mod tests {
             entry(RECEIVER_A_SHORT, "", 1),
             entry(RECEIVER_B_SHORT, "", 1),
         ];
-        let short_only =
-            |probe: &DiscoveryHandle<'_>| matches!(probe, DiscoveryHandle::Hid { usage: 1, .. });
+        let short_only = |probe: &DiscoveryHandle<'_>| {
+            matches!(probe, DiscoveryHandle::Hid { usage: 1, .. }).then_some(MatchScope::Product)
+        };
         let picked = pick_hid_devices(short_only, &entries);
         let paths: Vec<&str> = picked.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(paths, [RECEIVER_A_SHORT, RECEIVER_B_SHORT]);
@@ -497,6 +498,36 @@ mod tests {
         assert_eq!(late.len(), 1);
         assert_eq!(late[0].0.path, RECEIVER_B_SHORT);
         assert_eq!(late[0].1, 1);
+    }
+
+    #[test]
+    fn picker_prefers_the_collection_a_product_spec_matches() {
+        let node = "/dev/hidraw7";
+        let collection = |usage| HidDeviceInfo {
+            vid: 0x046d,
+            pid: 0xc354,
+            path: node.into(),
+            iface: 0,
+            serial: String::new(),
+            usage_page: 0xff43,
+            usage,
+        };
+        let entries = [collection(0x1a02), collection(0x1a08), collection(0x0001)];
+        let scope = |probe: &DiscoveryHandle<'_>| match probe {
+            DiscoveryHandle::Hid { usage: 0x1a02, .. } => Some(MatchScope::VendorWide),
+            DiscoveryHandle::Hid { usage: 0x1a08, .. } => Some(MatchScope::Product),
+            _ => None,
+        };
+        let picked = pick_hid_devices(scope, &entries);
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].usage, 0x1a08);
+
+        let vendor_wide_only = |probe: &DiscoveryHandle<'_>| {
+            scope(probe).filter(|scope| *scope == MatchScope::VendorWide)
+        };
+        let picked = pick_hid_devices(vendor_wide_only, &entries);
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].usage, 0x1a02);
     }
 
     #[tokio::test]

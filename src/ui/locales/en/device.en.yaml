@@ -98,6 +98,12 @@ device:
   children_no_child_devices: No child devices
   children_receiver: Receiver
   children_hold_pair_button: "Hold the device's pair button now…"
+  children_discovering: "Turn on the device and put it in pairing mode…"
+  children_pick_candidate: Choose the device to pair
+  children_type_passkey: Type this code on the keyboard, then press Enter.
+  children_click_passkey: "Click the mouse buttons in this order, then press both together:"
+  children_click_left: Left
+  children_click_right: Right
   children_cancel: Cancel
   children_slots_in_use: "%{used} of %{max} slots in use"
   children_pair_new_device: Pair new device

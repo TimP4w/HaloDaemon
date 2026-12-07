@@ -146,6 +146,7 @@ pub const CALLBACKS_V1: &[CallbackContract] = &[
     callback!("set_eq_bands", Capability, "dev, values", "nil"),
     callback!("start_pairing", Capability, "dev, timeout_seconds", "nil"),
     callback!("stop_pairing", Capability, "dev", "nil"),
+    callback!("pair_candidate", Optional, "dev, candidate_id", "nil"),
     callback!("unpair", Capability, "dev, slot", "nil"),
     callback!("pairing_status", Capability, "dev", "PairingStatus"),
     callback!("switch_profile", Capability, "dev, slot", "nil"),
@@ -210,7 +211,7 @@ pub const TABLES_V1: &[TableContract] = &[
     },
     TableContract {
         name: "dev.match",
-        fields: "transport; bus?; addr?; vid?; pid?; index?; key?; name?; declared extra fields",
+        fields: "transport; bus?; addr?; vid?; pid?; usage_page?; usage?; vendor_wide; index?; key?; name?; declared extra fields",
     },
     TableContract {
         name: "Event",
@@ -222,11 +223,11 @@ pub const TABLES_V1: &[TableContract] = &[
     },
     TableContract {
         name: "PollOutcome",
-        fields: "child_index?; state_changed?; children_changed?; button_events={pressed?, released?}",
+        fields: "child_index?; state_changed?; children_changed?; button_events={pressed?, released?, clicked?}",
     },
     TableContract {
         name: "InitTable",
-        fields: "ok?; model?; capabilities?; channels={{id; name; topology; led_count; led_ids?; leds?; rings?; chainable?; max_leds?; color_order?; cooling_channel?; native_effects?}, ...}?; native_effects?; lcd?; accessories?; controls?; dpi?; cooling={channels={{id; name; kind='fan'|'pump'; controllable}, ...}}?; key_remap?; keyboard?; ranges?; choices?",
+        fields: "ok?; retry?; model?; device_type?; capabilities?; channels={{id; name; topology; led_count; led_ids?; leds?; rings?; chainable?; max_leds?; color_order?; cooling_channel?; native_effects?}, ...}?; native_effects?; lcd?; accessories?; controls?; dpi?; cooling={channels={{id; name; kind='fan'|'pump'; controllable}, ...}}?; key_remap?; keyboard?; ranges?; choices?",
     },
     TableContract {
         name: "DetectedController",

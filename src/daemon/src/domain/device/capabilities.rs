@@ -54,6 +54,8 @@ pub trait PairingCapability: Send + Sync {
     async fn start_pairing(&self, timeout_secs: u8) -> Result<()>;
     /// Close the pairing lock, cancelling an in-progress pairing window.
     async fn stop_pairing(&self) -> Result<()>;
+    /// Pair the discovered candidate `id` listed in the pairing status.
+    async fn pair_candidate(&self, id: &str) -> Result<()>;
     /// Unpair the device occupying `slot` (1-based) and drop it from the
     /// receiver's own registries, returning the removed device so the caller can
     /// remove it from the app registry and close it. `None` if no device was

@@ -1180,6 +1180,18 @@ pub struct HidMatch {
     /// transport rate.
     #[serde(default)]
     pub max_bytes_per_sec: Option<u32>,
+    /// Input report ids the plugin receives; every other input report on the
+    /// node is dropped before it is queued, logged, or read.
+    #[serde(default)]
+    pub event_report_ids: Option<Vec<u8>>,
+}
+
+/// How narrowly a device spec names the hardware it accepts. Specs naming the
+/// product are offered a node before vendor-wide ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MatchScope {
+    VendorWide,
+    Product,
 }
 
 impl DeviceMatch {
@@ -1218,6 +1230,14 @@ impl DeviceSpec {
         match &self.transport {
             TransportSpec::Hid(hid) => Some(hid),
             _ => None,
+        }
+    }
+
+    pub fn match_scope(&self) -> MatchScope {
+        if self.hid().is_some_and(|hid| hid.pids.is_empty()) {
+            MatchScope::VendorWide
+        } else {
+            MatchScope::Product
         }
     }
 
@@ -1504,9 +1524,30 @@ impl PluginManifest {
             .unwrap_or(fallback)
     }
 
-    /// The first declared device spec that accepts `handle`, if any.
+    /// The first declared device spec that accepts `handle`, if any, preferring
+    /// one that names the handle's product.
     pub fn device_for(&self, handle: &DiscoveryHandle<'_>) -> Option<&DeviceSpec> {
-        self.devices.iter().find(|s| s.matches(handle))
+        self.device_accepting(|spec| spec.matches(handle))
+    }
+
+    pub fn device_accepting(&self, accepts: impl Fn(&DeviceSpec) -> bool) -> Option<&DeviceSpec> {
+        [MatchScope::Product, MatchScope::VendorWide]
+            .into_iter()
+            .find_map(|scope| {
+                self.devices
+                    .iter()
+                    .find(|spec| spec.match_scope() == scope && accepts(spec))
+            })
+    }
+
+    pub fn device_for_scope(
+        &self,
+        handle: &DiscoveryHandle<'_>,
+        scope: MatchScope,
+    ) -> Option<&DeviceSpec> {
+        self.devices
+            .iter()
+            .find(|s| s.match_scope() == scope && s.matches(handle))
     }
 
     /// Device specs that request an SMBus scan.
@@ -2326,6 +2367,9 @@ impl RawDeviceSpec {
             }
             if !hid.any && hid.vid.is_none() {
                 bail!("hid match requires a `vid` or explicit `any`");
+            }
+            if hid.event_report_ids.as_ref().is_some_and(Vec::is_empty) {
+                bail!("hid `event_report_ids` must list at least one report id");
             }
             if hid.pids.is_empty() {
                 hid.pids.extend(hid.pid);
@@ -4641,6 +4685,105 @@ mod tests {
         assert_eq!(hid.vid, Some(0x1234));
         assert_eq!(hid.pid, None);
         assert_eq!(hid.pids, vec![0x5678]);
+    }
+
+    #[test]
+    fn a_pidless_usage_match_catches_what_specific_entries_leave() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("catch_all");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("plugin.yaml"),
+            "id: catch_all\nversion: 1.0.0\napi: \"1.1\"\ncapabilities: [lighting]\ntransports:\n  hid: {}\ndevices:\n  - vendor: Acme\n    model: Receiver\n    match: { hid: { vid: 0x046d, pid: 0xc547 } }\n  - vendor: Acme\n    model: Any\n    match: { hid: { vid: 0x046d, usage_page: 0xff43, usage: 0x0202 } }\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("main.lua"), ENTRY_LUA).unwrap();
+        let manifest = parse_manifest_from_dir(&dir).unwrap();
+        let model = |vid, pid, usage_page, usage| {
+            manifest
+                .device_for(&DiscoveryHandle::Hid {
+                    vid,
+                    pid,
+                    path: "",
+                    serial: None,
+                    idx: 0,
+                    usage_page,
+                    usage,
+                    interface_number: None,
+                })
+                .map(|spec| spec.model.as_str())
+        };
+        assert_eq!(model(0x046d, 0xc547, 0xff43, 0x0202), Some("Receiver"));
+        assert_eq!(model(0x046d, 0xb023, 0xff43, 0x0202), Some("Any"));
+        assert_eq!(model(0x046d, 0xb023, 0, 0), Some("Any"));
+        assert_eq!(model(0x046d, 0xb023, 0x0001, 0x0002), None);
+        assert_eq!(model(0x046d, 0xb023, 0xff43, 0x0001), None);
+        assert_eq!(model(0x1234, 0xb023, 0xff43, 0x0202), None);
+    }
+
+    #[test]
+    fn a_spec_naming_the_product_wins_over_an_earlier_vendor_wide_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = write_plugin_dir(
+            tmp.path(),
+            "catch_first",
+            "capabilities: [lighting]\ntransports:\n  hid: {}\ndevices:\n  - vendor: Acme\n    model: Any\n    match: { hid: { vid: 0x046d, usage_page: 0xff43 } }\n  - vendor: Acme\n    model: Light\n    match: { hid: { vid: 0x046d, pids: [0xc900], usage_page: 0xff43 } }\n",
+            ENTRY_LUA,
+        );
+        let manifest = parse_manifest_from_dir(&dir).unwrap();
+        let handle = |pid| DiscoveryHandle::Hid {
+            vid: 0x046d,
+            pid,
+            path: "",
+            serial: None,
+            idx: 0,
+            usage_page: 0xff43,
+            usage: 0x0202,
+            interface_number: None,
+        };
+        let light = manifest.device_for(&handle(0xc900)).unwrap();
+        assert_eq!(light.model, "Light");
+        assert_eq!(light.match_scope(), MatchScope::Product);
+        let other = manifest.device_for(&handle(0xb023)).unwrap();
+        assert_eq!(other.model, "Any");
+        assert_eq!(other.match_scope(), MatchScope::VendorWide);
+    }
+
+    #[test]
+    fn event_report_ids_parse_and_must_not_be_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hid = |ids: &str| {
+            format!("capabilities: [lighting]\ntransports:\n  hid: {{}}\ndevices:\n  - vendor: Acme\n    model: Keys\n    match: {{ hid: {{ vid: 0x046d, usage_page: 0xff43{ids} }} }}\n")
+        };
+        let listed = write_plugin_dir(
+            tmp.path(),
+            "listed",
+            &hid(", event_report_ids: [0x10, 0x11]"),
+            ENTRY_LUA,
+        );
+        let manifest = parse_manifest_from_dir(&listed).unwrap();
+        assert_eq!(
+            manifest.devices[0].hid().unwrap().event_report_ids,
+            Some(vec![0x10, 0x11])
+        );
+        let unset = write_plugin_dir(tmp.path(), "unset", &hid(""), ENTRY_LUA);
+        assert_eq!(
+            parse_manifest_from_dir(&unset).unwrap().devices[0]
+                .hid()
+                .unwrap()
+                .event_report_ids,
+            None
+        );
+        let empty = write_plugin_dir(
+            tmp.path(),
+            "empty",
+            &hid(", event_report_ids: []"),
+            ENTRY_LUA,
+        );
+        assert!(parse_manifest_from_dir(&empty)
+            .unwrap_err()
+            .to_string()
+            .contains("event_report_ids"));
     }
 
     #[test]

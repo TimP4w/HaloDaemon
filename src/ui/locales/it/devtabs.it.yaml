@@ -29,6 +29,7 @@ devtabs:
   battery: Batteria
   offline: Offline
   charging_bolt: "⚡ in carica"
+  battery_full: carica
   led_count: "%{n} LED"
 
   info_id: ID

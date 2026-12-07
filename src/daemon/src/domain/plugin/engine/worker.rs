@@ -81,6 +81,8 @@ pub struct PollButtonEvents {
     pub pressed: Vec<u16>,
     #[serde(default)]
     pub released: Vec<u16>,
+    #[serde(default)]
+    pub clicked: Vec<u16>,
 }
 
 /// One accessory the plugin's `detect_accessories` reports.
@@ -189,6 +191,11 @@ pub struct DevMatch {
     /// HID product id, so a callback can branch on device variant (e.g. an LCD
     /// panel picking its native resolution). `None` for non-HID transports.
     pub pid: Option<u16>,
+    /// HID collection usage of the matched node; `None` when hidapi reports zero.
+    pub usage_page: Option<u16>,
+    pub usage: Option<u16>,
+    /// Matched by a device entry that names no product id.
+    pub vendor_wide: bool,
     /// The controller index for an integration child, so the shared script can
     /// route a capability call to the right remote controller. `None` for a
     /// directly-matched device (there's only one).
@@ -411,7 +418,10 @@ fn unknown_keyboard_layout() -> KeyboardLayout {
 #[derive(Debug, Default)]
 pub struct InitOutcome {
     pub ok: bool,
+    /// `{ ok = false, retry = false }`: the node is not this plugin's to drive.
+    pub stay_closed: bool,
     pub model: Option<String>,
+    pub device_type: Option<String>,
     /// Device-specific subset of the package's advertised capability union.
     /// `None` preserves the advertised set for older plugins.
     pub capabilities: Option<Vec<String>>,
@@ -438,8 +448,12 @@ pub struct InitOutcome {
 struct InitTable {
     #[serde(default = "default_true")]
     ok: bool,
+    #[serde(default = "default_true")]
+    retry: bool,
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    device_type: Option<String>,
     #[serde(default)]
     capabilities: Option<Vec<String>>,
     #[serde(default)]
@@ -908,7 +922,9 @@ impl PluginHandle {
                     }
                     Ok(InitOutcome {
                         ok: t.ok,
+                        stay_closed: !t.ok && !t.retry,
                         model: t.model,
+                        device_type: t.device_type,
                         capabilities: t.capabilities,
                         channels: t.channels,
                         native_effects: t.native_effects,
@@ -1299,6 +1315,10 @@ impl PluginHandle {
 
     pub async fn pairing_stop(&self) -> Result<()> {
         self.call("stop_pairing", ()).await
+    }
+
+    pub async fn pairing_pair_candidate(&self, id: &str) -> Result<()> {
+        self.call("pair_candidate", id.to_owned()).await
     }
 
     pub async fn pairing_unpair(&self, slot: u8) -> Result<()> {
@@ -1724,6 +1744,16 @@ fn build_match_table(lua: &Lua, m: &DevMatch) -> Result<Table> {
     if let Some(pid) = m.pid {
         t.set("pid", pid).map_err(|e| lua_err("match.pid", e))?;
     }
+    if let Some(usage_page) = m.usage_page {
+        t.set("usage_page", usage_page)
+            .map_err(|e| lua_err("match.usage_page", e))?;
+    }
+    if let Some(usage) = m.usage {
+        t.set("usage", usage)
+            .map_err(|e| lua_err("match.usage", e))?;
+    }
+    t.set("vendor_wide", m.vendor_wide)
+        .map_err(|e| lua_err("match.vendor_wide", e))?;
     if let Some(index) = m.index {
         t.set("index", index)
             .map_err(|e| lua_err("match.index", e))?;
@@ -1744,7 +1774,7 @@ mod tests {
     use super::*;
     use crate::infrastructure::drivers::transports::mock::test_transport::MockTransport;
     use crate::infrastructure::drivers::transports::{HidTransport, Transport, TransportEvent};
-    use halod_shared::types::RgbColor;
+    use halod_shared::types::{BatteryStatus, RgbColor};
 
     fn channel(id: &str) -> InitLightingChannel {
         InitLightingChannel {
@@ -1967,6 +1997,36 @@ mod tests {
         LightingState::Static {
             color: RgbColor { r: 1, g: 2, b: 3 },
         }
+    }
+
+    #[tokio::test]
+    async fn get_batteries_maps_every_status_string() {
+        let h = spawn(
+            r#"return { get_batteries = function()
+                local out = {}
+                for i, status in ipairs({ "charging", "discharging", "full", "unknown" }) do
+                    out[i] = { key = status, label = status, level = 100, status = status }
+                end
+                return out
+            end }"#,
+            vec![],
+        );
+        let statuses: Vec<_> = h
+            .battery_get()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|battery| battery.status)
+            .collect();
+        assert_eq!(
+            statuses,
+            [
+                BatteryStatus::Charging,
+                BatteryStatus::Discharging,
+                BatteryStatus::Full,
+                BatteryStatus::Unknown
+            ]
+        );
     }
 
     #[tokio::test]
@@ -2242,7 +2302,7 @@ mod tests {
         let h = spawn(
             r#"return {
                 read_status = function(dev)
-                  return { button_events = { pressed = { 3, 7 }, released = { 2 } } }
+                  return { button_events = { pressed = { 3, 7 }, released = { 2 }, clicked = { 9, 9 } } }
                 end,
             }"#,
             vec![],
@@ -2250,6 +2310,7 @@ mod tests {
         let events = h.poll().await.unwrap().button_events;
         assert_eq!(events.pressed, vec![3, 7]);
         assert_eq!(events.released, vec![2]);
+        assert_eq!(events.clicked, vec![9, 9]);
         h.close().await.unwrap();
     }
 

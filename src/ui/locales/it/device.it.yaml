@@ -98,6 +98,12 @@ device:
   children_no_child_devices: Nessun dispositivo associato
   children_receiver: Ricevitore
   children_hold_pair_button: "Tieni premuto il pulsante di accoppiamento del dispositivo…"
+  children_discovering: "Accendi il dispositivo e mettilo in modalità di accoppiamento…"
+  children_pick_candidate: Scegli il dispositivo da accoppiare
+  children_type_passkey: Digita questo codice sulla tastiera, poi premi Invio.
+  children_click_passkey: "Premi i tasti del mouse in questo ordine, poi entrambi insieme:"
+  children_click_left: Sinistro
+  children_click_right: Destro
   children_cancel: Annulla
   children_slots_in_use: "%{used} di %{max} slot in uso"
   children_pair_new_device: Accoppia nuovo dispositivo

@@ -21,23 +21,33 @@ fn baseline_rules() -> &'static str {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum NodeKind {
     Hidraw,
+    BluetoothHidraw,
     Usb,
 }
 
 impl NodeKind {
     fn render(self, vid: u16, pid: Option<u16>) -> String {
-        let selector = match self {
-            Self::Hidraw => "KERNEL==\"hidraw*\"",
-            Self::Usb => "SUBSYSTEM==\"usb\"",
-        };
         let product = pid.map_or_else(String::new, |pid| {
             format!(", ATTRS{{idProduct}}==\"{pid:04x}\"")
         });
-        format!("{selector}, ATTRS{{idVendor}}==\"{vid:04x}\"{product}, TAG+=\"uaccess\"")
+        let selector = match self {
+            Self::Hidraw => {
+                format!("KERNEL==\"hidraw*\", ATTRS{{idVendor}}==\"{vid:04x}\"{product}")
+            }
+            Self::BluetoothHidraw => {
+                format!("KERNEL==\"hidraw*\", KERNELS==\"{BLUETOOTH_BUS}:{vid:04X}:*\"")
+            }
+            Self::Usb => format!("SUBSYSTEM==\"usb\", ATTRS{{idVendor}}==\"{vid:04x}\"{product}"),
+        };
+        format!("{selector}, TAG+=\"uaccess\"")
     }
 }
 
 type RuleKey = (NodeKind, u16, Option<u16>);
+
+/// Bluetooth HID nodes have no USB parent carrying `idVendor`; their HID
+/// parent is named `<bus>:<VID>:<PID>.<instance>` in uppercase hex.
+const BLUETOOTH_BUS: &str = "0005";
 
 /// Assemble daemon-owned baseline rules with access rules inferred from the
 /// same scoped HID/USB/SMBus declarations that bound each plugin at runtime.
@@ -50,18 +60,20 @@ pub fn assemble(manifests: &[PluginManifest]) -> String {
     }) {
         let label = format!("{} ({})", manifest.display_name(), manifest.plugin_id);
         let raw_usb = manifest.transports.usb.is_some();
-        let hidraw_pid = |pid: u16| {
-            let vendor_wide = manifest
-                .transports
-                .hid
-                .as_ref()
-                .is_some_and(|hid| hid.udev_vendor_wide);
-            (!vendor_wide).then_some(pid)
-        };
+        let vendor_wide = manifest
+            .transports
+            .hid
+            .as_ref()
+            .is_some_and(|hid| hid.udev_vendor_wide);
+        let hidraw_pid = |pid: u16| (!vendor_wide).then_some(pid);
 
         for device in &manifest.devices {
             if let Some(hid) = device.hid() {
                 if let Some(vid) = hid.vid {
+                    if vendor_wide {
+                        insert(&mut rules, (NodeKind::Hidraw, vid, None), &label);
+                        insert(&mut rules, (NodeKind::BluetoothHidraw, vid, None), &label);
+                    }
                     for pid in hid.pids.iter().copied() {
                         insert(&mut rules, (NodeKind::Hidraw, vid, hidraw_pid(pid)), &label);
                         if raw_usb {
@@ -227,7 +239,9 @@ fn generated_device_rules(rules: &str) -> Vec<&str> {
     rules
         .lines()
         .filter(|line| {
-            line.contains("ATTRS{idVendor}") || line.starts_with("SUBSYSTEM==\"i2c-dev\"")
+            line.contains("ATTRS{idVendor}")
+                || line.contains("KERNELS==")
+                || line.starts_with("SUBSYSTEM==\"i2c-dev\"")
         })
         .collect()
 }
@@ -288,7 +302,10 @@ mod tests {
             .collect();
         assert_eq!(
             hidraw,
-            ["KERNEL==\"hidraw*\", ATTRS{idVendor}==\"046d\", TAG+=\"uaccess\""]
+            [
+                "KERNEL==\"hidraw*\", ATTRS{idVendor}==\"046d\", TAG+=\"uaccess\"",
+                "KERNEL==\"hidraw*\", KERNELS==\"0005:046D:*\", TAG+=\"uaccess\"",
+            ]
         );
         assert_eq!(
             output
@@ -296,7 +313,18 @@ mod tests {
                 .count(),
             2
         );
-        assert_eq!(device_rule_count(&output), 3);
+        assert_eq!(device_rule_count(&output), 4);
+    }
+
+    #[test]
+    fn only_vendor_wide_plugins_grant_bluetooth_hidraw() {
+        let temp = tempfile::tempdir().unwrap();
+        let manifest = plugin(
+            temp.path(),
+            "scoped",
+            "devices:\n  - vendor: Acme\n    model: One\n    match: { hid: { vid: 0x046d, pid: 0xc547 } }\ntransports: { hid: {} }\n",
+        );
+        assert!(!assemble(&[manifest]).contains("KERNELS=="));
     }
 
     #[test]
@@ -320,10 +348,21 @@ mod tests {
         assert!(!stale.current);
         assert_eq!(stale.plugins_requiring_update, ["logi"]);
 
+        std::fs::write(
+            &installed,
+            "KERNEL==\"hidraw*\", ATTRS{idVendor}==\"046d\", TAG+=\"uaccess\"\n",
+        )
+        .unwrap();
+        let usb_only = status_at_paths(&rules, &manifests, [installed.as_path()]);
+        assert_eq!(
+            usb_only.missing_rules_by_plugin["logi"],
+            ["KERNEL==\"hidraw*\", KERNELS==\"0005:046D:*\", TAG+=\"uaccess\""]
+        );
+
         std::fs::write(&installed, &rules).unwrap();
         let current = status_at_paths(&rules, &manifests, [installed.as_path()]);
         assert!(current.current);
-        assert_eq!(current.generated_rule_count, 1);
+        assert_eq!(current.generated_rule_count, 2);
     }
 
     #[test]

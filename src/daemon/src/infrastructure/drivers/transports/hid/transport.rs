@@ -118,6 +118,49 @@ fn write_batch(
     Ok(())
 }
 
+/// Input report ids a plugin receives. A node that also carries typing (a
+/// Bluetooth keyboard's single hidraw node) must never hand those reports to
+/// the plugin, its event queue, or the log.
+#[derive(Debug, Clone, Default)]
+pub struct ReportFilter(Option<Arc<[u8]>>);
+
+impl ReportFilter {
+    pub fn new(report_ids: Option<Vec<u8>>) -> Self {
+        Self(report_ids.map(Arc::from))
+    }
+
+    pub fn admits(&self, report: &[u8]) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|ids| report.first().is_some_and(|id| ids.contains(id)))
+    }
+}
+
+/// Read until an admitted report or an empty (timed-out) read. Every refused
+/// report consumes one queued input, so the loop ends.
+fn read_admitted(
+    mut read: impl FnMut(i32) -> Result<Vec<u8>>,
+    filter: &ReportFilter,
+    timeout_ms: i32,
+) -> Result<Vec<u8>> {
+    let deadline =
+        (timeout_ms >= 0).then(|| Instant::now() + Duration::from_millis(timeout_ms as u64));
+    loop {
+        let wait = deadline.map_or(timeout_ms, |deadline| {
+            i32::try_from(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis(),
+            )
+            .unwrap_or(i32::MAX)
+        });
+        let report = read(wait)?;
+        if report.is_empty() || filter.admits(&report) {
+            return Ok(report);
+        }
+    }
+}
+
 const EVENT_QUEUE_CAPACITY: usize = 256;
 const INPUT_REPORT_MAX: usize = 4096;
 
@@ -166,14 +209,16 @@ impl InputEndpoint {
 struct HidEvents {
     reports: Mutex<VecDeque<TransportEvent>>,
     wake: tokio::sync::watch::Sender<u64>,
+    filter: ReportFilter,
 }
 
 impl HidEvents {
-    fn new() -> Self {
+    fn new(filter: ReportFilter) -> Self {
         let (wake, _) = tokio::sync::watch::channel(0);
         Self {
             reports: Mutex::new(VecDeque::with_capacity(EVENT_QUEUE_CAPACITY)),
             wake,
+            filter,
         }
     }
 
@@ -183,6 +228,9 @@ impl HidEvents {
     }
 
     fn push(&self, endpoint: &'static str, data: Vec<u8>) {
+        if !self.filter.admits(&data) {
+            return;
+        }
         let mut reports = self.reports.lock();
         if reports.len() == EVENT_QUEUE_CAPACITY {
             reports.pop_front();
@@ -228,7 +276,6 @@ fn spawn_event_reader(dev: hidapi::HidDevice, endpoint: InputEndpoint, events: W
                 Ok(0) => {}
                 Ok(n) => {
                     buf.truncate(n);
-                    log::trace!("{} event reader read {n} bytes", endpoint.name());
                     events.push(endpoint.name(), buf);
                 }
                 Err(error) => {
@@ -239,14 +286,23 @@ fn spawn_event_reader(dev: hidapi::HidDevice, endpoint: InputEndpoint, events: W
         });
 }
 
-fn read_io(dev: &Mutex<hidapi::HidDevice>, size: usize, timeout_ms: i32) -> Result<Vec<u8>> {
-    let guard = dev.lock();
+fn read_once(dev: &hidapi::HidDevice, size: usize, timeout_ms: i32) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; size];
-    let n = guard
+    let n = dev
         .read_timeout(&mut buf, timeout_ms)
         .map_err(|e| anyhow::anyhow!("HID read error: {e}"))?;
     buf.truncate(n);
     Ok(buf)
+}
+
+fn read_io(
+    dev: &Mutex<hidapi::HidDevice>,
+    size: usize,
+    timeout_ms: i32,
+    filter: &ReportFilter,
+) -> Result<Vec<u8>> {
+    let guard = dev.lock();
+    read_admitted(|wait| read_once(&guard, size, wait), filter, timeout_ms)
 }
 
 fn read_any_io(
@@ -254,18 +310,15 @@ fn read_any_io(
     companion: Option<&Mutex<hidapi::HidDevice>>,
     size: usize,
     timeout_ms: i32,
+    filter: &ReportFilter,
 ) -> Result<Vec<u8>> {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(0) as u64);
     loop {
         for dev in std::iter::once(primary).chain(companion) {
             let guard = dev.lock();
-            let mut buf = vec![0u8; size];
-            let n = guard
-                .read_timeout(&mut buf, 0)
-                .map_err(|e| anyhow::anyhow!("HID read error: {e}"))?;
-            if n != 0 {
-                buf.truncate(n);
-                return Ok(buf);
+            let report = read_admitted(|_| read_once(&guard, size, 0), filter, 0)?;
+            if !report.is_empty() {
+                return Ok(report);
             }
         }
         if timeout_ms <= 0 || Instant::now() >= deadline {
@@ -294,6 +347,7 @@ pub struct HidTransport {
     primary_path: Arc<str>,
     companion_path: Option<Arc<str>>,
     event_listener_started: Arc<Mutex<bool>>,
+    filter: ReportFilter,
     report_size: Option<usize>,
     timeout_ms: i32,
     /// When true, writes use `send_feature_report()` (HIDIOCSFEATURE) instead of
@@ -314,6 +368,9 @@ impl HidTransport {
     /// under the write lock (a GET_REPORT ioctl must not race a concurrent
     /// write on the same fd) and the same hang timeout as `feature_exchange`.
     fn get_report(&self, report_id: u8, size: usize, kind: ReportKind) -> Result<Vec<u8>> {
+        if matches!(kind, ReportKind::Input) && !self.filter.admits(&[report_id]) {
+            anyhow::bail!("input report {report_id:#04x} is not in event_report_ids");
+        }
         let state = self.io.write_access(0)?;
         let mut buf = vec![0u8; size + 1];
         buf[0] = report_id;
@@ -352,10 +409,11 @@ impl HidTransport {
                 },
                 limit,
             ),
-            events: Arc::new(HidEvents::new()),
+            events: Arc::new(HidEvents::new(ReportFilter::default())),
             primary_path: Arc::from(path),
             companion_path: None,
             event_listener_started: Arc::new(Mutex::new(false)),
+            filter: ReportFilter::default(),
             report_size,
             timeout_ms,
             use_feature_report,
@@ -385,15 +443,25 @@ impl HidTransport {
         };
         Ok(Self {
             io: Metered::new(HidState { primary, companion }, limit),
-            events: Arc::new(HidEvents::new()),
+            events: Arc::new(HidEvents::new(ReportFilter::default())),
             primary_path: Arc::from(primary_path),
             companion_path: (!companion_path.is_empty() && companion_path != primary_path)
                 .then(|| Arc::from(companion_path)),
             event_listener_started: Arc::new(Mutex::new(false)),
+            filter: ReportFilter::default(),
             report_size,
             timeout_ms,
             use_feature_report,
         })
+    }
+
+    /// Restrict every input path (reads, events, stale drains) to `filter`.
+    pub fn admitting(self, filter: ReportFilter) -> Self {
+        Self {
+            events: Arc::new(HidEvents::new(filter.clone())),
+            filter,
+            ..self
+        }
     }
 
     fn frame(&self, data: &[u8]) -> Vec<u8> {
@@ -475,6 +543,7 @@ impl Transport for HidTransport {
             &self.io.read_access().primary.read_dev,
             size,
             self.timeout_ms,
+            &self.filter,
         )
     }
 
@@ -532,7 +601,7 @@ impl HidTransportTrait for HidTransport {
 
     fn read_companion(&self, size: usize) -> Result<Vec<u8>> {
         let companion = Self::companion(self.io.read_access())?;
-        read_io(&companion.read_dev, size, self.timeout_ms)
+        read_io(&companion.read_dev, size, self.timeout_ms, &self.filter)
     }
 
     fn write_many_companion(&self, packets: &[Vec<u8>]) -> Result<()> {
@@ -583,7 +652,12 @@ impl HidTransportTrait for HidTransport {
     }
 
     fn read_nonblocking(&self, size: usize) -> Result<Vec<u8>> {
-        read_io(&self.io.read_access().primary.read_dev, size, 0)
+        read_io(
+            &self.io.read_access().primary.read_dev,
+            size,
+            0,
+            &self.filter,
+        )
     }
 
     fn read_any(&self, size: usize) -> Result<Vec<u8>> {
@@ -593,6 +667,7 @@ impl HidTransportTrait for HidTransport {
             state.companion.as_ref().map(|io| &*io.read_dev),
             size,
             self.timeout_ms,
+            &self.filter,
         )
     }
 
@@ -618,7 +693,7 @@ mod tests {
 
     #[test]
     fn event_queue_is_bounded_and_drops_the_oldest_event() {
-        let events = HidEvents::new();
+        let events = HidEvents::new(ReportFilter::default());
         for value in 0..=EVENT_QUEUE_CAPACITY {
             events.push(InputEndpoint::Primary.name(), vec![value as u8]);
         }
@@ -629,7 +704,7 @@ mod tests {
 
     #[test]
     fn deferred_report_enters_only_the_event_queue() {
-        let events = HidEvents::new();
+        let events = HidEvents::new(ReportFilter::default());
         events.defer(vec![0xde, 0xad]);
         let drained = events.drain(8);
         assert_eq!(drained.len(), 1);
@@ -677,7 +752,7 @@ mod tests {
 
     #[test]
     fn defer_bumps_the_event_wake_watch() {
-        let events = HidEvents::new();
+        let events = HidEvents::new(ReportFilter::default());
         let rx = events.wake.subscribe();
         assert!(!rx.has_changed().unwrap());
         events.defer(vec![0x01]);
@@ -686,7 +761,7 @@ mod tests {
 
     #[test]
     fn bounded_drain_rewakes_for_the_remaining_tail() {
-        let events = HidEvents::new();
+        let events = HidEvents::new(ReportFilter::default());
         let mut rx = events.wake.subscribe();
         for value in 0..3 {
             events.push(InputEndpoint::Primary.name(), vec![value]);
@@ -699,6 +774,78 @@ mod tests {
         assert_eq!(first.len(), 1);
         assert!(rx.has_changed().unwrap());
         assert_eq!(events.drain(8).len(), 2);
+    }
+
+    fn vendor_reports_only() -> ReportFilter {
+        ReportFilter::new(Some(vec![0x10, 0x11]))
+    }
+
+    #[test]
+    fn an_unset_filter_admits_every_report() {
+        let filter = ReportFilter::default();
+        assert!(filter.admits(&[0x01, 0x04]));
+        assert!(filter.admits(&[]));
+    }
+
+    #[test]
+    fn filtered_events_queue_only_listed_report_ids() {
+        let events = HidEvents::new(vendor_reports_only());
+        let rx = events.wake.subscribe();
+        events.push(InputEndpoint::Primary.name(), vec![0x01, 0x00, 0x04]);
+        assert!(!rx.has_changed().unwrap(), "a refused report never wakes");
+        events.push(InputEndpoint::Primary.name(), vec![0x11, 0xff, 0x04]);
+        let drained = events.drain(8);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].data, vec![0x11, 0xff, 0x04]);
+    }
+
+    #[test]
+    fn a_filtered_read_skips_refused_reports_until_one_is_admitted() {
+        let mut source = VecDeque::from(vec![vec![0x01, 4], vec![0x01, 0], vec![0x10, 1]]);
+        let report = read_admitted(
+            |_| Ok(source.pop_front().unwrap_or_default()),
+            &vendor_reports_only(),
+            0,
+        )
+        .unwrap();
+        assert_eq!(report, vec![0x10, 1]);
+        assert!(source.is_empty());
+    }
+
+    #[test]
+    fn a_filtered_read_of_only_refused_reports_times_out_empty() {
+        let mut source = VecDeque::from(vec![vec![0x01, 4], vec![0x01, 0]]);
+        let mut waits = Vec::new();
+        let report = read_admitted(
+            |wait| {
+                waits.push(wait);
+                Ok(source.pop_front().unwrap_or_default())
+            },
+            &vendor_reports_only(),
+            50,
+        )
+        .unwrap();
+        assert!(report.is_empty());
+        assert_eq!(waits.len(), 3);
+        assert!(waits.windows(2).all(|pair| pair[1] <= pair[0]));
+        assert!(waits.iter().all(|wait| (0..=50).contains(wait)));
+    }
+
+    #[test]
+    fn an_unbounded_read_keeps_waiting_unbounded() {
+        let mut source = VecDeque::from(vec![vec![0x01], vec![0x10]]);
+        let mut waits = Vec::new();
+        let report = read_admitted(
+            |wait| {
+                waits.push(wait);
+                Ok(source.pop_front().unwrap_or_default())
+            },
+            &vendor_reports_only(),
+            -1,
+        )
+        .unwrap();
+        assert_eq!(report, vec![0x10]);
+        assert_eq!(waits, [-1, -1]);
     }
 
     #[test]

@@ -12,7 +12,9 @@ use crate::domain::plugin::engine::transport::{
 use crate::domain::plugin::manifest::{DeviceSpec, PluginManifest};
 use crate::domain::plugin::ResolvedConfig;
 use crate::domain::registry::observers::discovery::DiscoveryHandle;
-use crate::infrastructure::drivers::transports::hid::{physical_path_stem, HidTransport};
+use crate::infrastructure::drivers::transports::hid::{
+    physical_path_stem, HidTransport, ReportFilter,
+};
 use crate::infrastructure::drivers::transports::usb::UsbCollection;
 use crate::infrastructure::drivers::transports::usb::UsbSelector;
 
@@ -34,9 +36,8 @@ fn matches(spec: &DeviceSpec, handle: &DiscoveryHandle<'_>) -> bool {
     let pid_ok = spec.pids.is_empty() || spec.pids.contains(pid);
     (spec.any || spec.vid == Some(*vid))
         && pid_ok
-        // Linux hidraw does not expose collection usages (both are zero), so
-        // usage selectors only narrow the split collections on platforms that
-        // actually report them.
+        // hidapi reads usages from the report descriptor and reports zero when
+        // it cannot parse one; zero matches any usage selector.
         && spec
             .usage_page
             .is_none_or(|u| *usage_page == 0 || u == *usage_page)
@@ -99,6 +100,12 @@ fn open(
     } else {
         HidTransport::open(path, report_size, hid.timeout_ms, hid.feature_report, limit)?
     };
+    let transport = transport.admitting(ReportFilter::new(
+        manifest
+            .device_for(handle)
+            .and_then(DeviceSpec::hid)
+            .and_then(|hid| hid.event_report_ids.clone()),
+    ));
     let usb = if manifest.transports.usb.is_some() {
         Some(super::usb::open_usb(
             manifest,
