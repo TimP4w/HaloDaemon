@@ -81,6 +81,8 @@ pub struct PollButtonEvents {
     pub pressed: Vec<u16>,
     #[serde(default)]
     pub released: Vec<u16>,
+    #[serde(default)]
+    pub clicked: Vec<u16>,
 }
 
 /// One accessory the plugin's `detect_accessories` reports.
@@ -2300,7 +2302,7 @@ mod tests {
         let h = spawn(
             r#"return {
                 read_status = function(dev)
-                  return { button_events = { pressed = { 3, 7 }, released = { 2 } } }
+                  return { button_events = { pressed = { 3, 7 }, released = { 2 }, clicked = { 9, 9 } } }
                 end,
             }"#,
             vec![],
@@ -2308,6 +2310,7 @@ mod tests {
         let events = h.poll().await.unwrap().button_events;
         assert_eq!(events.pressed, vec![3, 7]);
         assert_eq!(events.released, vec![2]);
+        assert_eq!(events.clicked, vec![9, 9]);
         h.close().await.unwrap();
     }
 

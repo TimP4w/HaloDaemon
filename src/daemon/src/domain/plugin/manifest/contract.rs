@@ -223,7 +223,7 @@ pub const TABLES_V1: &[TableContract] = &[
     },
     TableContract {
         name: "PollOutcome",
-        fields: "child_index?; state_changed?; children_changed?; button_events={pressed?, released?}",
+        fields: "child_index?; state_changed?; children_changed?; button_events={pressed?, released?, clicked?}",
     },
     TableContract {
         name: "InitTable",

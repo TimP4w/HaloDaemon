@@ -2368,6 +2368,12 @@ fn open_device(
                                 outcome.button_events.released.iter().copied(),
                             )?,
                         )?;
+                        item.set(
+                            "clicked",
+                            lua.create_sequence_from(
+                                outcome.button_events.clicked.iter().copied(),
+                            )?,
+                        )?;
                         if let Some(index) = outcome.child_index {
                             item.set("child_index", index)?;
                         }

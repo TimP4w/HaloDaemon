@@ -797,19 +797,22 @@ impl LuaDevice {
                         }
                         if outcome.button_events.pressed.is_empty()
                             && outcome.button_events.released.is_empty()
+                            && outcome.button_events.clicked.is_empty()
                         {
                             continue;
                         }
                         log::trace!(
-                            "button event device={device_id} child_index={:?} pressed={:?} released={:?}",
+                            "button event device={device_id} child_index={:?} pressed={:?} released={:?} clicked={:?}",
                             outcome.child_index,
                             outcome.button_events.pressed,
-                            outcome.button_events.released
+                            outcome.button_events.released,
+                            outcome.button_events.clicked
                         );
                         app.input_events.publish(crate::application::state::ButtonEvent {
                             device_id: device_id.clone(),
                             pressed: outcome.button_events.pressed,
                             released: outcome.button_events.released,
+                            clicked: outcome.button_events.clicked,
                         });
                     }
                 }
@@ -924,12 +927,14 @@ impl LuaDevice {
                             observed_changed |= events.state_changed;
                             if !events.button_events.pressed.is_empty()
                                 || !events.button_events.released.is_empty()
+                                || !events.button_events.clicked.is_empty()
                             {
                                 if let Some(app) = poll_notify.upgrade() {
                                     app.input_events.publish(crate::application::state::ButtonEvent {
                                             device_id: poll_device_id.clone(),
                                             pressed: events.button_events.pressed,
                                             released: events.button_events.released,
+                                            clicked: events.button_events.clicked,
                                         });
                                 }
                             }
