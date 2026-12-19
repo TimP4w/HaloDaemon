@@ -131,6 +131,19 @@
 
             shellHook = ''
               echo "HaloDaemon dev shell ready."
+              cat >&2 <<'EOF'
+── HaloDaemon ──────────────────────────────────────────
+  run      cd src && cargo run -p halod     daemon
+           cd src && cargo run -p halod-gui UI
+  build    cd src && cargo build --workspace
+           nix build                        halod
+           nix build .#gnome-extension
+  test     cd src && cargo test --workspace
+           cargo test -p <crate> <test>
+  lint     cargo fmt --all -- --check
+           cargo clippy --workspace --all-targets -- -D warnings
+  licenses reuse lint
+EOF
             '';
           };
         }
