@@ -138,6 +138,16 @@ pub async fn stop_pairing(id: DeviceId, app: Arc<AppState>) -> Result<()> {
     Ok(())
 }
 
+pub async fn pair_candidate(id: DeviceId, candidate_id: String, app: Arc<AppState>) -> Result<()> {
+    let device = require_device_owned_id(&id, &app).await?;
+    let cap = device
+        .as_pairing()
+        .context("device does not support pairing")?;
+    cap.pair_candidate(&candidate_id).await?;
+    app.record_change(Change::Device(id)).await;
+    Ok(())
+}
+
 pub async fn unpair(id: DeviceId, slot: u8, app: Arc<AppState>) -> Result<()> {
     let device = require_device_owned_id(&id, &app).await?;
     let cap = device
@@ -189,6 +199,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(mock.calls(), ["stop_pairing"]);
+    }
+
+    #[tokio::test]
+    async fn pair_candidate_forwards_the_chosen_id() {
+        let (mock, app) = receiver();
+        pair_candidate("mock_receiver".parse().unwrap(), "aa:bb".into(), app)
+            .await
+            .unwrap();
+        assert_eq!(mock.calls(), ["pair_candidate aa:bb"]);
     }
 
     #[tokio::test]

@@ -437,6 +437,9 @@ pub enum DeviceOp {
         timeout_secs: u8,
     },
     ReceiverStopPairing,
+    ReceiverPairCandidate {
+        candidate_id: String,
+    },
     ReceiverUnpair {
         slot: u8,
     },
@@ -543,6 +546,7 @@ impl DeviceOp {
             | Self::OnboardProfileSwitch { .. }
             | Self::ReceiverStartPairing { .. }
             | Self::ReceiverStopPairing
+            | Self::ReceiverPairCandidate { .. }
             | Self::ReceiverUnpair { .. }
             | Self::ResetAllButtonMappings
             | Self::ResetButtonMapping { .. }
@@ -924,6 +928,15 @@ mod tests {
                     op: DeviceOp::ReceiverStopPairing,
                 },
                 json!({"type": "device", "device_id": "rcv", "op": {"type": "receiver_stop_pairing"}}),
+            ),
+            (
+                DaemonCommand::Device {
+                    device_id: "rcv".parse().unwrap(),
+                    op: DeviceOp::ReceiverPairCandidate {
+                        candidate_id: "c1".into(),
+                    },
+                },
+                json!({"type": "device", "device_id": "rcv", "op": {"type": "receiver_pair_candidate", "candidate_id": "c1"}}),
             ),
             (
                 DaemonCommand::Device {

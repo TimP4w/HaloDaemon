@@ -659,6 +659,9 @@ async fn dispatch_device(
             receiver::start_pairing(device_id, timeout_secs, app).await
         }
         DeviceOp::ReceiverStopPairing => receiver::stop_pairing(device_id, app).await,
+        DeviceOp::ReceiverPairCandidate { candidate_id } => {
+            receiver::pair_candidate(device_id, candidate_id, app).await
+        }
         DeviceOp::ReceiverUnpair { slot } => receiver::unpair(device_id, slot, app).await,
     }
 }

@@ -31,7 +31,7 @@ pub use engine::worker::run_pre_scan;
 #[cfg(any(test, feature = "plugin-test"))]
 #[allow(unused_imports)]
 pub use manifest::parse_manifest_from_dir;
-pub use manifest::{DeviceSpec, EffectKind, PluginManifest, ProbeMode};
+pub use manifest::{DeviceSpec, EffectKind, MatchScope, PluginManifest, ProbeMode};
 
 use engine::{command_resolve, device, transport, worker};
 use manifest::{requirements, udev};
@@ -46,6 +46,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::domain::device::Device;
+use crate::domain::registry::identity::{identity_from_handle, LocationKey};
 use crate::domain::registry::observers::discovery::DiscoveryHandle;
 use halod_shared::ids::{DeviceId, PluginId};
 
@@ -211,6 +212,33 @@ pub(crate) const TRANSPORT_OPEN_BACKOFF: std::time::Duration = std::time::Durati
 const RUNTIME_RECOVERY_ATTEMPTS: u32 = 3;
 const RUNTIME_ERROR_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// What the current plugin-load episode refuses to open again. Every retry
+/// boundary (reload, re-enable, replug, full rescan) resets both halves together.
+#[derive(Default)]
+struct OpenEpisode {
+    /// Failed transport opens and inits, keyed by the stable plugin device id.
+    failures: HashMap<(PluginId, DeviceId), crate::util::backoff::FailureStreak>,
+    /// HID nodes whose `initialize` declined them for good, keyed by
+    /// normalized node path; also forgotten when the node disappears.
+    rejections: HashSet<(PluginId, String)>,
+}
+
+impl OpenEpisode {
+    fn reset(&mut self, plugin_id: Option<&PluginId>) {
+        match plugin_id {
+            Some(plugin_id) => {
+                self.failures.retain(|(failed, _), _| failed != plugin_id);
+                self.rejections
+                    .retain(|(rejecting, _)| rejecting != plugin_id);
+            }
+            None => {
+                self.failures.clear();
+                self.rejections.clear();
+            }
+        }
+    }
+}
+
 /// The device-plugin registry: every piece of runtime-mutable plugin state the
 /// daemon owns. Held as [`crate::application::state::AppState::registry`] (one per process in
 /// production, one per `AppState` in tests — so tests are isolated without a
@@ -237,11 +265,7 @@ pub struct Registry {
     /// and a reconcile re-applies device state — so a failure that survives one
     /// would otherwise queue the next retry forever.
     runtime_recovery: Arc<crate::util::backoff::RetryQueue>,
-    /// Failed transport opens in the current plugin-load episode, keyed by the
-    /// stable plugin device id. A successful open, plugin reload, or a USB
-    /// replug resets it.
-    transport_open_failures:
-        RwLock<HashMap<(PluginId, DeviceId), crate::util::backoff::FailureStreak>>,
+    open_episode: RwLock<OpenEpisode>,
     content_revision: std::sync::atomic::AtomicU64,
 }
 
@@ -623,9 +647,7 @@ impl Registry {
     /// Start a fresh transport-open episode for one plugin. Used when its
     /// enable state changes so disabling and re-enabling is an explicit retry.
     fn reset_transport_open_failures_for(&self, plugin_id: &PluginId) {
-        self.transport_open_failures
-            .write()
-            .retain(|(failed_plugin_id, _), _| failed_plugin_id != plugin_id);
+        self.open_episode.write().reset(Some(plugin_id));
         self.runtime_recovery.clear(plugin_id);
     }
 
@@ -650,16 +672,42 @@ impl Registry {
 
     /// A user-requested full discovery is another explicit retry boundary.
     pub(crate) fn reset_transport_open_failures(&self) {
-        self.transport_open_failures.write().clear();
+        self.open_episode.write().reset(None);
         self.runtime_recovery.clear_all();
+    }
+
+    pub(crate) fn note_init_rejection(&self, plugin_id: &PluginId, path: &str) {
+        self.open_episode
+            .write()
+            .rejections
+            .insert((plugin_id.clone(), path.to_owned()));
+    }
+
+    fn init_rejected(&self, plugin_id: &PluginId, handle: &DiscoveryHandle<'_>) -> bool {
+        let Some(LocationKey::HidPath(path)) = identity_from_handle(handle).location else {
+            return false;
+        };
+        self.open_episode
+            .read()
+            .rejections
+            .contains(&(plugin_id.clone(), path))
+    }
+
+    /// Forget rejections of HID nodes that are no longer enumerated.
+    pub(crate) fn retain_init_rejections(&self, present: impl Fn(&str) -> bool) {
+        self.open_episode
+            .write()
+            .rejections
+            .retain(|(_, path)| present(path));
     }
 
     /// Transport kinds of plugins with an open or init failure that still has
     /// attempts left, so a retry loop can rescan only the buses that need it.
     pub(crate) fn retryable_open_failure_kinds(&self) -> HashSet<&'static str> {
         let plugins: HashSet<PluginId> = self
-            .transport_open_failures
+            .open_episode
             .read()
+            .failures
             .iter()
             .filter(|(_, streak)| streak.failures() < TRANSPORT_OPEN_ATTEMPTS)
             .map(|((plugin_id, _), _)| plugin_id.clone())
@@ -673,8 +721,9 @@ impl Registry {
     }
 
     pub(crate) fn transport_open_blocked(&self, key: &(PluginId, DeviceId)) -> bool {
-        self.transport_open_failures
+        self.open_episode
             .read()
+            .failures
             .get(key)
             .is_some_and(|streak| {
                 streak.failures() >= TRANSPORT_OPEN_ATTEMPTS
@@ -684,8 +733,9 @@ impl Registry {
 
     fn note_transport_open_failure(&self, key: (PluginId, DeviceId)) -> u32 {
         let now = tokio::time::Instant::now();
-        self.transport_open_failures
+        self.open_episode
             .write()
+            .failures
             .entry(key)
             .and_modify(|streak| streak.record(now))
             .or_insert_with(|| crate::util::backoff::FailureStreak::first(now))
@@ -1080,8 +1130,9 @@ impl Registry {
 
     /// A later successful initialization ends the per-device failure episode.
     pub(crate) fn clear_init_error(&self, plugin_id: &PluginId, device_id: &DeviceId) {
-        self.transport_open_failures
+        self.open_episode
             .write()
+            .failures
             .remove(&(plugin_id.clone(), device_id.clone()));
         let scope = HealthScope::device(plugin_id, device_id);
         let should_clear = self
@@ -2034,7 +2085,7 @@ impl Registry {
             s.presets = presets;
             s.origins = scan.origins;
         });
-        self.transport_open_failures.write().clear();
+        self.open_episode.write().reset(None);
         self.content_revision
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
@@ -2173,6 +2224,17 @@ impl Registry {
                 DiscoveryHandle::UsbNonHid { pid, .. } => Some(*pid),
                 _ => None,
             },
+            usage_page: match handle {
+                DiscoveryHandle::Hid { usage_page, .. } => {
+                    (*usage_page != 0).then_some(*usage_page)
+                }
+                _ => None,
+            },
+            usage: match handle {
+                DiscoveryHandle::Hid { usage, .. } => (*usage != 0).then_some(*usage),
+                _ => None,
+            },
+            vendor_wide: spec.match_scope() == MatchScope::VendorWide,
             index: None,
             key: None,
             name: None,
@@ -2261,36 +2323,42 @@ impl Registry {
         // The snapshot is a frozen `Arc`, not a lock guard, so `build_device` can
         // freely take its own snapshots with no risk of a recursive-read deadlock.
         let state = self.snapshot();
-        for manifest in state.manifests.iter() {
-            let Some(spec) = manifest.device_for(handle) else {
-                continue;
-            };
-            // Only a `Ready` plugin shadows a native driver; a disabled or
-            // blocked one falls through to the native path.
-            match self.activation_status(app.secret_store.as_ref(), manifest) {
-                ActivationState::Ready(ready) => {
-                    return self.build_device(app, manifest, spec, handle, ready, known);
+        for scope in [MatchScope::Product, MatchScope::VendorWide] {
+            for manifest in state.manifests.iter() {
+                let Some(spec) = manifest.device_for_scope(handle, scope) else {
+                    continue;
+                };
+                // Only a `Ready` plugin shadows a native driver; a disabled or
+                // blocked one falls through to the native path.
+                match self.activation_status(app.secret_store.as_ref(), manifest) {
+                    ActivationState::Ready(_)
+                        if self.init_rejected(&manifest.plugin_id, handle) => {}
+                    ActivationState::Ready(ready) => {
+                        return self.build_device(app, manifest, spec, handle, ready, known);
+                    }
+                    ActivationState::MissingRequirements(missing) => {
+                        log::debug!(
+                            "plugin '{}' matches this device but is inactive: {} unmet blocking requirement(s)",
+                            manifest.plugin_id,
+                            missing.len()
+                        );
+                    }
+                    ActivationState::Disabled => {}
                 }
-                ActivationState::MissingRequirements(missing) => {
-                    log::debug!(
-                        "plugin '{}' matches this device but is inactive: {} unmet blocking requirement(s)",
-                        manifest.plugin_id,
-                        missing.len()
-                    );
-                }
-                ActivationState::Disabled => {}
             }
         }
         None
     }
 
-    pub fn has_match(&self, handle: &DiscoveryHandle<'_>) -> bool {
+    /// The narrowest scope at which an enabled plugin accepts `handle`.
+    pub fn match_scope(&self, handle: &DiscoveryHandle<'_>) -> Option<MatchScope> {
         let state = self.snapshot();
         state
             .manifests
             .iter()
             .filter(|m| m.supports_current_platform() && !state.disabled.contains(&m.plugin_id))
-            .any(|m| m.device_for(handle).is_some())
+            .filter_map(|m| m.device_for(handle).map(DeviceSpec::match_scope))
+            .max()
     }
 
     /// Collect every [`DeviceSpec`] declared by the named plugins' manifests

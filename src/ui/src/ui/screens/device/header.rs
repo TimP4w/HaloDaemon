@@ -193,10 +193,12 @@ fn header_meta(dev: &WireDevice) -> String {
         } else {
             t!("devtabs.battery").to_string()
         };
-        parts.push(if matches!(b.status, BatteryStatus::Charging) {
-            format!("{label} {}% {}", b.level, t!("devtabs.charging_bolt"))
-        } else {
-            format!("{label} {}%", b.level)
+        parts.push(match b.status {
+            BatteryStatus::Charging => {
+                format!("{label} {}% {}", b.level, t!("devtabs.charging_bolt"))
+            }
+            BatteryStatus::Full => format!("{label} {}", t!("devtabs.battery_full")),
+            _ => format!("{label} {}%", b.level),
         });
     }
     let leds = led_count(dev);
@@ -325,6 +327,9 @@ mod tests {
             header_meta(&headset),
             "Headset · Wireless · Headset 80% · Charging Slot 100%"
         );
+        headset.capabilities[1] =
+            DeviceCapability::Battery(vec![cell("main", "Battery", 100, BatteryStatus::Full)]);
+        assert_eq!(header_meta(&headset), "Headset · Wireless · Battery full");
 
         let mut hub = dev(DeviceType::Hub, vec![]);
         hub.transport = Some("smbus".into());

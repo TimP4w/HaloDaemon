@@ -131,6 +131,9 @@ KERNEL=="hidraw*", ATTRS{idVendor}=="1e71", ATTRS{idProduct}=="3012", TAG+="uacc
 # NZXT Kraken Z/Elite (nzxt_kraken)
 KERNEL=="hidraw*", ATTRS{idVendor}=="1e71", ATTRS{idProduct}=="3014", TAG+="uaccess"
 
+# Logitech HID++ (logitech)
+KERNEL=="hidraw*", KERNELS=="0005:046D:*", TAG+="uaccess"
+
 # Philips Evnia 49 (philips_evnia)
 SUBSYSTEM=="usb", ATTRS{idVendor}=="0cf2", ATTRS{idProduct}=="b201", TAG+="uaccess"
 

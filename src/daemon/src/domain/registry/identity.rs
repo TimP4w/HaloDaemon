@@ -183,7 +183,7 @@ pub fn opaque_location(value: &str) -> Option<LocationKey> {
     (!value.is_empty()).then(|| LocationKey::Opaque(value.to_owned()))
 }
 
-fn normalize_hid_path(path: &str) -> String {
+pub(crate) fn normalize_hid_path(path: &str) -> String {
     let path = path.trim_matches(|c: char| c.is_whitespace() || c == '\0');
     #[cfg(windows)]
     {

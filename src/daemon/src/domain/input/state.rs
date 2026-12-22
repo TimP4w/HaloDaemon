@@ -14,6 +14,8 @@ pub struct ButtonEvent {
     pub pressed: Vec<u16>,
     /// CIDs that transitioned to released since the last event.
     pub released: Vec<u16>,
+    /// CIDs pressed and released again, in order, after the transitions above.
+    pub clicked: Vec<u16>,
 }
 
 /// Key-remap input plumbing owned by `KeyRemapEngine`.

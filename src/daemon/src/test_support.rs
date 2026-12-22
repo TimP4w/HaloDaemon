@@ -917,6 +917,10 @@ impl PairingCapability for MockDevice {
         self.record_call("stop_pairing".into());
         Ok(())
     }
+    async fn pair_candidate(&self, id: &str) -> Result<()> {
+        self.record_call(format!("pair_candidate {id}"));
+        Ok(())
+    }
     async fn unpair(&self, slot: u8) -> Result<Option<Arc<dyn Device>>> {
         self.record_call(format!("unpair {slot}"));
         Ok(None)

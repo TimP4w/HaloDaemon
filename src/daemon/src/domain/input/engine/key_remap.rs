@@ -184,6 +184,17 @@ impl KeyRemapEngine {
             self.handle_button(&action, true, cid, &event.device_id, held)
                 .await;
         }
+        for &cid in &event.clicked {
+            let action = Self::resolve(
+                mappings.iter().find(|m| m.cid == cid),
+                self.layer_shift_active(),
+            )
+            .clone();
+            self.handle_button(&action, true, cid, &event.device_id, held)
+                .await;
+            self.handle_button(&action, false, cid, &event.device_id, held)
+                .await;
+        }
     }
 
     /// Retry any `RestorePending` momentary-DPI entries for `device_id`.
@@ -651,6 +662,7 @@ mod tests {
                     device_id: "dev1".parse().unwrap(),
                     pressed: vec![],
                     released: vec![],
+                    clicked: vec![],
                 },
                 &mut held,
                 &mut HashMap::new(),
@@ -702,6 +714,7 @@ mod tests {
             device_id: "dev1".parse().unwrap(),
             pressed: vec![0x51],
             released: vec![0x50],
+            clicked: vec![],
         };
         engine.process_event(event, &mut held, &mut pressed).await;
 
@@ -709,6 +722,42 @@ mod tests {
             !engine.layer_shift_active(),
             "layer shift release in the same notification must be processed"
         );
+    }
+
+    #[tokio::test]
+    async fn a_clicked_cid_runs_its_action_pressed_then_released() {
+        let dev = Arc::new(
+            MockDevice::new("dev1")
+                .with_dpi_initial(800)
+                .with_key_remap_mappings(vec![mapping(
+                    0xf001,
+                    ButtonAction::MomentaryDpi { dpi: 1600 },
+                    ButtonAction::Native,
+                )]),
+        );
+        let app = app_with(vec![dev.clone()]);
+        let engine = test_engine(Arc::clone(&app));
+        let mut held = HashMap::new();
+        let mut pressed = HashMap::new();
+        engine
+            .process_event(
+                ButtonEvent {
+                    device_id: "dev1".parse().unwrap(),
+                    pressed: vec![],
+                    released: vec![],
+                    clicked: vec![0xf001],
+                },
+                &mut held,
+                &mut pressed,
+            )
+            .await;
+
+        assert_eq!(*dev.dpi_direct_last.as_ref().unwrap().lock(), Some(800));
+        assert!(
+            held.is_empty(),
+            "the click's release ends the momentary DPI"
+        );
+        assert!(pressed.is_empty(), "a click leaves nothing held");
     }
 
     #[tokio::test]
@@ -840,6 +889,7 @@ mod tests {
             device_id: "dev_a".parse().unwrap(),
             pressed: vec![0x50],
             released: vec![],
+            clicked: vec![],
         };
         engine.process_event(event_a, &mut held, &mut pressed).await;
         assert!(engine.layer_shift_active());
@@ -849,6 +899,7 @@ mod tests {
             device_id: "dev_b".parse().unwrap(),
             pressed: vec![0x51],
             released: vec![],
+            clicked: vec![],
         };
         engine.process_event(event_b, &mut held, &mut pressed).await;
         assert!(
@@ -861,6 +912,7 @@ mod tests {
             device_id: "dev_a".parse().unwrap(),
             pressed: vec![],
             released: vec![0x50],
+            clicked: vec![],
         };
         engine
             .process_event(event_a_rel, &mut held, &mut pressed)
@@ -903,6 +955,7 @@ mod tests {
                     device_id: "dev1".parse().unwrap(),
                     pressed: vec![0x51],
                     released: vec![],
+                    clicked: vec![],
                 },
                 &mut held,
                 &mut pressed,
@@ -927,6 +980,7 @@ mod tests {
                     device_id: "dev1".parse().unwrap(),
                     pressed: vec![],
                     released: vec![0x51],
+                    clicked: vec![],
                 },
                 &mut held,
                 &mut pressed,
@@ -958,6 +1012,7 @@ mod tests {
             device_id: "dev1".parse().unwrap(),
             pressed: vec![0x51],
             released: vec![],
+            clicked: vec![],
         };
         engine.process_event(press(), &mut held, &mut pressed).await;
         engine.process_event(press(), &mut held, &mut pressed).await;
@@ -988,6 +1043,7 @@ mod tests {
             device_id: "dev1".parse().unwrap(),
             pressed: vec![],
             released: vec![0x51],
+            clicked: vec![],
         };
 
         engine
@@ -996,6 +1052,7 @@ mod tests {
                     device_id: "dev1".parse().unwrap(),
                     pressed: vec![0x51],
                     released: vec![],
+                    clicked: vec![],
                 },
                 &mut held,
                 &mut pressed,

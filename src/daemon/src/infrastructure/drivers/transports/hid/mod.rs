@@ -3,7 +3,7 @@
 
 mod transport;
 
-pub use transport::HidTransport;
+pub use transport::{HidTransport, ReportFilter};
 
 /// The part of an enumeration path shared by every collection of one USB
 /// interface. Windows paths name the collection and its instance index

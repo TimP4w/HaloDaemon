@@ -53,7 +53,7 @@ use super::manifest::{
 };
 use super::transport::PluginIo;
 use super::worker::{DetectedController, DevMatch, InitControls, PluginHandle};
-use crate::domain::registry::identity::{DeviceIdentity, DeviceOrigin};
+use crate::domain::registry::identity::{DeviceIdentity, DeviceOrigin, LocationKey};
 use std::collections::{HashMap, HashSet};
 
 const POLL_FAILURE_DEGRADE_THRESHOLD: u8 = 3;
@@ -429,6 +429,7 @@ pub struct LuaDevice {
     identity: OnceLock<DeviceIdentity>,
     transport_kind: &'static str,
     dynamic_model: OnceLock<String>,
+    dynamic_device_type: OnceLock<DeviceType>,
     worker: Option<PluginHandle>,
     transport: Option<PluginIo>,
     /// The shared HTTP capability runtime (integration roots and their children
@@ -796,19 +797,22 @@ impl LuaDevice {
                         }
                         if outcome.button_events.pressed.is_empty()
                             && outcome.button_events.released.is_empty()
+                            && outcome.button_events.clicked.is_empty()
                         {
                             continue;
                         }
                         log::trace!(
-                            "button event device={device_id} child_index={:?} pressed={:?} released={:?}",
+                            "button event device={device_id} child_index={:?} pressed={:?} released={:?} clicked={:?}",
                             outcome.child_index,
                             outcome.button_events.pressed,
-                            outcome.button_events.released
+                            outcome.button_events.released,
+                            outcome.button_events.clicked
                         );
                         app.input_events.publish(crate::application::state::ButtonEvent {
                             device_id: device_id.clone(),
                             pressed: outcome.button_events.pressed,
                             released: outcome.button_events.released,
+                            clicked: outcome.button_events.clicked,
                         });
                     }
                 }
@@ -923,12 +927,14 @@ impl LuaDevice {
                             observed_changed |= events.state_changed;
                             if !events.button_events.pressed.is_empty()
                                 || !events.button_events.released.is_empty()
+                                || !events.button_events.clicked.is_empty()
                             {
                                 if let Some(app) = poll_notify.upgrade() {
                                     app.input_events.publish(crate::application::state::ButtonEvent {
                                             device_id: poll_device_id.clone(),
                                             pressed: events.button_events.pressed,
                                             released: events.button_events.released,
+                                            clicked: events.button_events.clicked,
                                         });
                                 }
                             }
@@ -1034,6 +1040,7 @@ impl LuaDevice {
                 .unwrap_or("tcp"),
             identity: OnceLock::new(),
             dynamic_model: OnceLock::new(),
+            dynamic_device_type: OnceLock::new(),
             worker,
             transport,
             http: None,
@@ -1079,12 +1086,23 @@ impl LuaDevice {
         }
     }
 
-    /// Set the weak self-reference (children need the parent as a `FanHub`).
-    /// Called from `build_device` inside `Arc::new_cyclic`.
+    fn remember_rejection(&self) {
+        let Some(LocationKey::HidPath(path)) =
+            self.identity.get().and_then(|i| i.location.as_ref())
+        else {
+            return;
+        };
+        if let Some(app) = self.notify.upgrade() {
+            app.registry.note_init_rejection(&self.plugin_id, path);
+        }
+    }
+
     pub(in crate::domain::plugin) fn set_identity(&self, identity: DeviceIdentity) {
         let _ = self.identity.set(identity);
     }
 
+    /// Set the weak self-reference (children need the parent as a `FanHub`).
+    /// Called from `build_device` inside `Arc::new_cyclic`.
     pub(in crate::domain::plugin) fn set_self_ref(&mut self, weak: Weak<LuaDevice>) {
         self.self_ref = weak;
     }
@@ -1220,7 +1238,10 @@ impl Device for LuaDevice {
     }
 
     fn wire_device_type(&self) -> DeviceType {
-        self.device_type
+        self.dynamic_device_type
+            .get()
+            .copied()
+            .unwrap_or(self.device_type)
     }
 
     fn control_layout(&self) -> Vec<CategoryLayout> {
@@ -1339,6 +1360,18 @@ impl Device for LuaDevice {
         }
         if let Some(model) = outcome.model {
             let _ = self.dynamic_model.set(model);
+        }
+        if let Some(name) = outcome.device_type {
+            match serde_json::from_value::<DeviceType>(serde_json::Value::String(name.clone())) {
+                Ok(device_type) => {
+                    let _ = self.dynamic_device_type.set(device_type);
+                }
+                Err(_) => log::warn!(
+                    "plugin '{}' returned unknown device_type '{name}' for '{}'; keeping the manifest type",
+                    self.plugin_id,
+                    self.id
+                ),
+            }
         }
         if let Some(keyboard) = outcome.keyboard {
             self.lighting.install_keyboard(keyboard);
@@ -1469,6 +1502,9 @@ impl Device for LuaDevice {
             self.event_resume.notify_one();
         } else {
             self.record_call_outcome(true, DegradeReason::CallFailed);
+            if outcome.stay_closed {
+                self.remember_rejection();
+            }
         }
         Ok(outcome.ok)
     }
@@ -2458,6 +2494,11 @@ impl PairingCapability for LuaDevice {
         self.track(result).await
     }
 
+    async fn pair_candidate(&self, id: &str) -> Result<()> {
+        let result = self.worker()?.pairing_pair_candidate(id).await;
+        self.track(result).await
+    }
+
     /// Runs the plugin's hardware-side unpair. The receiver use case follows
     /// this by reconciling the controller's explicitly owned children, which
     /// removes the departed paired slot from the registry.
@@ -3236,6 +3277,80 @@ mod tests {
             7
         );
         dev.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn initialize_device_type_overrides_the_manifest_type() {
+        for (returned, expected) in [
+            ("mouse", DeviceType::Mouse),
+            ("keyboard", DeviceType::Keyboard),
+            ("toaster", DeviceType::Other),
+        ] {
+            let script = format!(
+                "return {{ initialize = function() return {{ device_type = '{returned}' }} end }}"
+            );
+            let (_tmp, manifest) = test_manifest("runtime_type", &["lighting"], &script);
+            assert_eq!(manifest.devices[0].device_type, None);
+            let dev = hid_device(
+                "runtime_type-0",
+                &manifest,
+                Arc::new(MockTransport::empty()),
+            );
+            assert!(dev.initialize().await.unwrap());
+            assert_eq!(dev.wire_device_type(), expected, "{returned}");
+            dev.close().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_a_final_rejection_is_remembered_for_the_node() {
+        for (returned, remembered) in [
+            ("{ ok = false, retry = false }", true),
+            ("{ ok = false }", false),
+            ("false", false),
+        ] {
+            let script = format!("return {{ initialize = function() return {returned} end }}");
+            let (_tmp, manifest) = test_manifest("picky", &["lighting"], &script);
+            let app = crate::test_support::app_with(vec![]);
+            let dev = LuaDevice::new(LuaDeviceParts {
+                id: "picky-0".parse().unwrap(),
+                manifest: &manifest,
+                spec: Some(&manifest.devices[0]),
+                notify: Arc::downgrade(&app),
+                runtime: Some(Arc::new(Mutex::new(RuntimeState::OpeningTransport))),
+                worker: LuaDeviceWorker::Spawn(Box::new(LuaDeviceSpawnParts {
+                    dev_match: hid_match(),
+                    transport: PluginIo::Stream {
+                        transport: Arc::new(MockTransport::empty()),
+                        usb: None,
+                    },
+                    handle: tokio::runtime::Handle::current(),
+                    granted: Vec::new(),
+                    config: HashMap::new(),
+                    data: Default::default(),
+                })),
+            });
+            let handle = crate::domain::registry::observers::discovery::DiscoveryHandle::Hid {
+                vid: 1,
+                pid: 2,
+                path: "/dev/hidraw9",
+                serial: None,
+                idx: 0,
+                usage_page: 0,
+                usage: 0,
+                interface_number: None,
+            };
+            dev.set_identity(crate::domain::registry::identity::identity_from_handle(
+                &handle,
+            ));
+            assert!(!dev.initialize().await.unwrap());
+            assert_eq!(
+                app.registry.init_rejected(&manifest.plugin_id, &handle),
+                remembered,
+                "{returned}"
+            );
+            dev.close().await;
+        }
     }
 
     /// A chainable channel that declares `cooling_channel` and a plugin whose
