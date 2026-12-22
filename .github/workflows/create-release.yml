@@ -2,7 +2,8 @@ name: Create Release
 
 # Triggered manually to cut a new release in the correct order:
 #   1. commit      — create and push the immutable version commit
-#   2. lint/test/build — checkout that exact SHA on Linux and Windows
+#   2. check/build — run the CI checks and build the release binaries from that
+#                    exact SHA, side by side
 #   3. package     — package only binaries built from that SHA
 #   4. tag/publish — tag the tested SHA and attach all artifacts
 
@@ -24,69 +25,20 @@ permissions:
   contents: write
 
 jobs:
-  # ── Calculate version ────────────────────────────────────────────
-  # Lightweight — reads Cargo.toml, computes the new version string.
-  # Runs first so both test jobs can start immediately.
-  version:
-    runs-on: ubuntu-latest
-    outputs:
-      new_version: ${{ steps.calc.outputs.new }}
-    steps:
-      - uses: actions/checkout@v7.0.0
-        with:
-          ref: main
-
-      - name: Calculate new version
-        id: calc
-        run: |
-          CURRENT=$(grep -oP '^version = "\K[^"]+' src/Cargo.toml | head -1)
-          echo "current=$CURRENT" >> "$GITHUB_OUTPUT"
-
-          IFS='.' read -r MAJOR MINOR PATCH <<< "$CURRENT"
-          case "${{ inputs.version_type }}" in
-            major)
-              MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
-            minor)
-              MINOR=$((MINOR + 1)); PATCH=0 ;;
-            patch)
-              PATCH=$((PATCH + 1)) ;;
-            keep)
-              ;;
-          esac
-          NEW="${MAJOR}.${MINOR}.${PATCH}"
-          echo "new=$NEW" >> "$GITHUB_OUTPUT"
-          echo "Current: $CURRENT → New: $NEW"
-
-  # ── Lint (Linux) ─────────────────────────────────────────────────
-  # Clippy shares no artifacts with the release build, so it runs beside it.
-  lint-linux:
+  # ── Checks ───────────────────────────────────────────────────────
+  # The same tests and lints as a PR, on the release commit. They run in the
+  # dev profile against the CI caches, beside the release builds instead of in
+  # front of them.
+  checks:
     needs: [prepare]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7.0.0
-        with:
-          ref: ${{ needs.prepare.outputs.release_sha }}
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.prepare.outputs.release_sha }}
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libhidapi-dev libusb-1.0-0-dev libpipewire-0.3-dev libudev-dev \
-            libwayland-dev libxkbcommon-dev libdbus-1-dev \
-            clang libclang-dev pkg-config
-
-      - name: Clippy
-        working-directory: src
-        run: cargo clippy --release --workspace --all-targets -- -D warnings
-
-  # ── Test (Linux) ─────────────────────────────────────────────────
-  # Run the full test suite, then build the release binaries and hand them to
-  # the packaging jobs.
-  test-linux:
+  # ── Build (Linux) ────────────────────────────────────────────────
+  # Build the release binaries from scratch and hand them to the packaging
+  # jobs.
+  build-linux:
     needs: [prepare]
     runs-on: ubuntu-latest
     steps:
@@ -109,10 +61,6 @@ jobs:
         with:
           tool: cargo-about
 
-      - name: Test
-        working-directory: src
-        run: cargo test --release --workspace
-
       - name: Build release binaries
         working-directory: src
         env:
@@ -121,7 +69,9 @@ jobs:
           cargo build --release --workspace
           mkdir -p release-binaries
           cp target/release/halod target/release/halod-gui release-binaries/
-          cargo build --release -p halod --features plugin-test
+          # Resolved across the workspace like the build above, so only the
+          # daemon crate is recompiled for the feature.
+          cargo build --release --workspace --bin halod --features halod/plugin-test
 
       - name: Stage plugin tooling
         run: |
@@ -145,36 +95,10 @@ jobs:
             src/release-binaries/halod
             src/release-binaries/halod-gui
 
-  # ── Lint (Windows) ───────────────────────────────────────────────
-  lint-windows:
-    needs: [prepare]
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v7.0.0
-        with:
-          ref: ${{ needs.prepare.outputs.release_sha }}
-
-      - name: Set up MSYS2 (UCRT64)
-        uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884 #v2.32.0
-        with:
-          msystem: UCRT64
-          update: true
-          install: >-
-            git
-            mingw-w64-ucrt-x86_64-gcc
-            mingw-w64-ucrt-x86_64-pkgconf
-            mingw-w64-ucrt-x86_64-rust
-
-      - name: Clippy
-        shell: msys2 {0}
-        run: |
-          cd src
-          cargo clippy --release --workspace --all-targets -- -D warnings
-
-  # ── Test (Windows) ───────────────────────────────────────────────
-  # Run the tests, then build the release binaries (daemon + egui UI +
-  # elevated broker) and hand them to the installer step.
-  test-windows:
+  # ── Build (Windows) ──────────────────────────────────────────────
+  # Build the release binaries (daemon + egui UI + elevated broker) from
+  # scratch and hand them to the installer step.
+  build-windows:
     needs: [prepare]
     runs-on: windows-latest
     steps:
@@ -194,12 +118,6 @@ jobs:
             mingw-w64-ucrt-x86_64-rust
             mingw-w64-ucrt-x86_64-cargo-about
             mingw-w64-ucrt-x86_64-python
-
-      - name: Test
-        shell: msys2 {0}
-        run: |
-          cd src
-          cargo test --release --workspace
 
       - name: Build release binaries
         shell: msys2 {0}
@@ -235,10 +153,9 @@ jobs:
   # ── Prepare ──────────────────────────────────────────────────────
   # Create the immutable release source commit before any build starts.
   prepare:
-    needs: [version]
     runs-on: ubuntu-latest
     outputs:
-      new_version: ${{ needs.version.outputs.new_version }}
+      new_version: ${{ steps.calc.outputs.new }}
       release_sha: ${{ steps.release_commit.outputs.sha }}
     # Matches ci.yml so its linux-test dependency cache is a hit here.
     env:
@@ -249,6 +166,27 @@ jobs:
       - uses: actions/checkout@v7.0.0
         with:
           ref: main
+
+      - name: Calculate new version
+        id: calc
+        run: |
+          CURRENT=$(grep -oP '^version = "\K[^"]+' src/Cargo.toml | head -1)
+          echo "current=$CURRENT" >> "$GITHUB_OUTPUT"
+
+          IFS='.' read -r MAJOR MINOR PATCH <<< "$CURRENT"
+          case "${{ inputs.version_type }}" in
+            major)
+              MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
+            minor)
+              MINOR=$((MINOR + 1)); PATCH=0 ;;
+            patch)
+              PATCH=$((PATCH + 1)) ;;
+            keep)
+              ;;
+          esac
+          NEW="${MAJOR}.${MINOR}.${PATCH}"
+          echo "new=$NEW" >> "$GITHUB_OUTPUT"
+          echo "Current: $CURRENT → New: $NEW"
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -273,7 +211,9 @@ jobs:
         working-directory: src
         run: |
           set -euo pipefail
-          cargo build -p halod
+          # Resolved across the workspace, as in the cached CI build, so the
+          # cached dependencies are reused as they are.
+          cargo build --workspace --bin halod
           target/debug/halod udev-rules \
             --catalog https://timp4w.github.io/HaloDaemon-plugins/catalog.yaml \
             > ../udev/60-halod.rules
@@ -282,7 +222,7 @@ jobs:
 
       - name: Bump version in Cargo.toml and Cargo.lock
         run: |
-          v="${{ needs.version.outputs.new_version }}"
+          v="${{ steps.calc.outputs.new }}"
           python3 - "$v" <<'PY'
           import pathlib, re, sys
           version = sys.argv[1]
@@ -324,7 +264,7 @@ jobs:
       - name: Create release commit
         id: release_commit
         run: |
-          v="${{ needs.version.outputs.new_version }}"
+          v="${{ steps.calc.outputs.new }}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add src/Cargo.toml src/Cargo.lock packaging/arch/PKGBUILD \
@@ -336,7 +276,7 @@ jobs:
 
       - name: Pin PKGBUILD to release commit
         run: |
-          v="${{ needs.version.outputs.new_version }}"
+          v="${{ steps.calc.outputs.new }}"
           release_sha="${{ steps.release_commit.outputs.sha }}"
           python3 - "$release_sha" <<'PY'
           import pathlib, re, sys
@@ -360,10 +300,10 @@ jobs:
           git push origin HEAD:main
 
   # ── Windows installer ────────────────────────────────────────────
-  # Takes the already-built Windows binaries from the test phase and
+  # Takes the already-built Windows binaries from the build phase and
   # packages them into an Inno Setup installer. No Rust rebuild.
   windows-installer:
-    needs: [test-windows, prepare]
+    needs: [build-windows, prepare]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7.0.0
@@ -411,10 +351,10 @@ jobs:
           path: packaging/windows/Output/halod-setup-x64.exe
 
   # ── Linux tarball ────────────────────────────────────────────────
-  # Takes the already-built Linux binaries from the test phase and
+  # Takes the already-built Linux binaries from the build phase and
   # packages them into a tarball. No Rust rebuild.
   linux-tarball:
-    needs: [test-linux, prepare]
+    needs: [build-linux, prepare]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.0
@@ -476,7 +416,7 @@ jobs:
   # the GUI's dlopened libs are declared in [package.metadata.deb] in
   # src/daemon/Cargo.toml.
   linux-deb:
-    needs: [test-linux, prepare]
+    needs: [build-linux, prepare]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.0
@@ -519,7 +459,7 @@ jobs:
   # an Ubuntu-built binary resolves on Fedora. The GUI's dlopened libs are
   # declared explicitly in [package.metadata.generate-rpm] in src/daemon/Cargo.toml.
   linux-rpm:
-    needs: [test-linux, prepare]
+    needs: [build-linux, prepare]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.0
@@ -563,8 +503,7 @@ jobs:
     needs:
       [
         prepare,
-        lint-linux,
-        lint-windows,
+        checks,
         windows-installer,
         linux-tarball,
         linux-deb,

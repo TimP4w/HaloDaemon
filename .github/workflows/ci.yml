@@ -1,15 +1,24 @@
 name: CI
 
-# Build, test, and lint every workspace member on Windows (daemon, GUI,
+# Test and lint every workspace member on Windows (daemon, GUI,
 # hardware-access library, and broker) on every push and PR. Linux receives the
-# same workspace coverage; no installer is built here.
+# same workspace coverage; no installer is built here. The release workflow
+# calls this file to check its release commit.
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit to check instead of the triggering one
+        type: string
+        default: ""
 
+# `github.workflow` is the caller's name in a called run, so a release never
+# queues behind a push run on the same branch.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Debug info is the bulk of a dev build's codegen, link time, and cache size,
@@ -26,6 +35,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.0
+        with:
+          ref: ${{ inputs.ref }}
       - name: Reject silently disabled test modules
         shell: bash
         run: |
@@ -47,12 +58,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.0
+        with:
+          ref: ${{ inputs.ref }}
       - name: REUSE lint
         uses: fsfe/reuse-action@676e2d560c9a403aa252096d99fcab3e1132b0f5 # v6.0.0
 
   # Windows covers every workspace member, including the GUI, hardware-access
   # library, and elevated register-bus broker. Clippy shares no artifacts with
-  # a real build, so it runs beside build+test instead of after it.
+  # a real build, so it runs beside the tests instead of after them.
+  #
+  # There is no separate `cargo build`: the daemon and GUI are binary-only
+  # crates, so it would compile both a second time, and clippy already checks
+  # their non-test configuration.
   win-build-test:
     runs-on: windows-latest
     strategy:
@@ -62,6 +79,8 @@ jobs:
     name: win-${{ matrix.task }}
     steps:
       - uses: actions/checkout@v7.0.0
+        with:
+          ref: ${{ inputs.ref }}
 
       # Minimal UCRT64 toolchain: GNU Rust plus gcc/pkgconf for hidapi/rusb.
       - name: Set up MSYS2 (UCRT64)
@@ -97,13 +116,6 @@ jobs:
           key: win-${{ matrix.task }}-${{ steps.rust.outputs.rustc }}-${{ hashFiles('src/Cargo.lock') }}
           restore-keys: win-${{ matrix.task }}-${{ steps.rust.outputs.rustc }}-
 
-      - name: Build workspace
-        if: matrix.task == 'test'
-        shell: msys2 {0}
-        run: |
-          cd src
-          cargo build --workspace
-
       - name: Test workspace
         if: matrix.task == 'test'
         shell: msys2 {0}
@@ -119,7 +131,7 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Save cargo cache
-        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -137,6 +149,8 @@ jobs:
     name: linux-${{ matrix.task }}
     steps:
       - uses: actions/checkout@v7.0.0
+        with:
+          ref: ${{ inputs.ref }}
 
       - name: Install build dependencies
         run: |
@@ -154,18 +168,13 @@ jobs:
         with:
           workspaces: src
           shared-key: linux-${{ matrix.task }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.event_name == 'push' }}
 
       - name: Install cargo-about
         if: matrix.task == 'test'
         uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-about
-
-      - name: Build all
-        if: matrix.task == 'test'
-        working-directory: src
-        run: cargo build --workspace
 
       - name: Test all
         if: matrix.task == 'test'
@@ -182,10 +191,15 @@ jobs:
         working-directory: src
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
+  # A new advisory is not a property of a release commit, so a calling release
+  # skips this.
   audit:
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.0
+        with:
+          ref: ${{ inputs.ref }}
       - name: Install cargo-audit
         uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
